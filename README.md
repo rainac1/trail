@@ -1,58 +1,66 @@
 # Trail
 
-[English](README.en.md) | 中文
+English | [中文](README.zh-CN.md)
 
-Windows 全屏透明叠加层：在光标身后显示一串残影。鼠标每回报一次，就多一个尾迹点；程序自动
-检测每个活动显示器的单帧刷新时间与 DPI，每个尾迹点按所在屏幕的刷新率显示一帧就消失。尾迹
-长度取决于光标在这段时间内移动了多远。
+A transparent Windows overlay that renders a single-frame cursor trail, drawing every mouse sample within the frame without discarding intermediate sample data to improve click accuracy.
 
-多屏与动态拓扑：全系统始终只维护一个叠加层窗口并跟随光标所在显示器移动（避免在非活动显示
-器上残留置顶窗口影响视频硬件平面）；支持不同分辨率、不同刷新率与混合 DPI，插拔显示器或修
-改分辨率、刷新率、缩放比例后自动适配，无需重启。
+Multi-monitor & dynamic topology: only a single overlay window is maintained system-wide, following
+the cursor's current monitor (keeping non-active monitors free of topmost overlays so video playback
+keeps hardware planes/MPO). Mixed resolutions, refresh rates, and per-monitor DPI scaling are
+supported, and monitor hot-plugging or display/DPI/refresh-rate changes adapt automatically without
+restarting.
 
-运行期间会通过 DirectComposition 帧统计为**每个显示器分别**被动监测实际帧时间：某块屏幕偏
-离自身基准（例如播放视频触发 VRR 降频/抖动或 DWM 持续掉帧）时，仅暂停并隐藏该屏叠加层，不
-影响其他屏幕正常显示尾迹；待该屏帧时间重新贴合基准后自动恢复。
+While running, it passively monitors DWM's actual frame timing **independently for each monitor**
+via DirectComposition frame statistics: when a monitor deviates from its own baseline (for example,
+video playback triggering VRR or sustained DWM frame drops), the overlay pauses and hides on that
+monitor without affecting other monitors, and resumes automatically once timing stabilizes.
 
-## 构建
+## Build
 
-前置：Windows 11（21H2 及以上）、Visual Studio 2022+（“使用 C++ 的桌面开发”工作负载，含 Windows 11 SDK 10.0.22000+）、CMake 3.16+。
+Requirements: Windows 11 (21H2+), Visual Studio 2022+ ("Desktop development with C++" with Windows 11 SDK 10.0.22000+), CMake 3.16+.
 
 ```bat
 build.bat            REM Release
 build.bat Debug      REM Debug
 ```
 
-产物：`build\trail.exe`（Ninja）或 `build\Release\trail.exe`（MSBuild）。
+Output: `build\trail.exe` (Ninja) or `build\Release\trail.exe` (MSBuild).
 
-## 运行
+## Run
 
 ```bat
 build\trail.exe
 build\trail.exe --sprites 96
 ```
 
-| 参数 | 含义 |
+| Option | Meaning |
 |---|---|
-| `--sprites <n>` | 最多同时显示多少个尾迹点，默认 64 |
-| `--opacity-base <val>` | 基于尾随零分级亮度的几何级数底数（级别 `ctz(k)+1`，线性光不透明度 `1/base^level`），默认 `1.618`，设为 `1` 关闭分级 |
-| `--log` | 开启诊断日志，写入 exe 同目录的 `trail.log`（默认关闭） |
+| `--sprites <n>` | max number of trail points shown at once (default 64) |
+| `--opacity-base <val>` | geometric base for trailing-zero graded opacity (`level = ctz(k) + 1`, linear opacity `1 / base^level`; default `1.618`, `1` for uniform opacity) |
+| `--log` | enable diagnostic logging to `trail.log` next to the executable (off by default) |
 
-`Ctrl+Alt+Q` 退出（若热键已被其他程序占用则直接退出；不支持重复启动多个实例）。
+Quit with `Ctrl+Alt+Q` (exits immediately if the hotkey is already in use; single-instance only).
 
-## 已知限制
+## Known limitations
 
-- **跨屏边界瞬间会清空前一屏残余尾迹**：为避免在多个显示器上同时常驻全屏置顶窗口拖慢视频
-  合成，程序只维护一个跟随光标移动的叠加层窗口；光标跨屏时仅会丢弃前一屏剩余不到一帧的残影。
-- **同时最多 64 个尾迹点**。高回报率鼠标在较低刷新率下，最早的点可能会被提前挤掉；如果尾迹看起来比实际
-  移动短，把 `--sprites` 调大。
-- **持续不间断移动超过 `--sprites` 个采样点时，偶尔最新的一小段尾迹会被较旧的点盖住**；
-  停顿清空后会重置顺序，一帧尾迹下几乎看不出来。
-- **显卡驱动重置、睡眠唤醒等情况可能让尾迹整体消失**；程序会自动恢复，恢复前有一小段空白。
-- **需要支持 DirectX 11 的显卡，并且 Windows 的桌面合成保持开启**（默认开启）。
+- **Crossing a monitor boundary clears the previous monitor's remaining trail.** To avoid keeping
+  multiple full-screen topmost windows that can degrade video composition, the app moves a single
+  overlay window to the cursor's current monitor, dropping the remaining sub-frame tail on the
+  previous monitor when crossing over.
+- **At most 64 trail points at once.** With a high-polling-rate mouse on a lower refresh rate, the
+  oldest points may be dropped early; if the trail looks shorter than the cursor's actual movement,
+  raise `--sprites`.
+- **During continuous movement past `--sprites` samples, the newest part of the trail can
+  occasionally be covered by older points**; pausing resets the order, and at a one-frame lifetime
+  it is barely visible.
+- **A GPU driver reset, sleep/resume, or a similar event can make the whole trail disappear**;
+  the program recovers automatically, with a short blank period.
+- **A DirectX 11-capable GPU is required, and Windows desktop composition must stay enabled**
+  (it is on by default).
 
-## 日志
+## Log
 
-默认不写日志文件。传入 `--log` 时会在 exe 同目录写入 `trail.log`（程序运行时也能查看），
-记录启动失败、显卡异常后的自动恢复、显示器变化与活动期统计；设置 `TRAIL_NO_UI=1` 可以关闭
-启动失败时的弹窗。
+File logging is off by default. Pass `--log` to write `trail.log` next to the executable (readable
+while the program is running) for startup failures, automatic recovery after a GPU problem,
+display changes, and active-window stats. Set `TRAIL_NO_UI=1` to suppress the message box on
+startup failure.
