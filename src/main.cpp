@@ -103,6 +103,7 @@ bool g_topologyDirty = false;
 uint64_t g_topologyRebuildAt = 0;
 
 HHOOK g_mouseHook = nullptr;
+HWINEVENTHOOK g_desktopHook = nullptr;
 bool g_mouseHookReady = false;
 bool g_deviceLost = false;
 bool g_tearingDownWindow = false;
@@ -116,6 +117,7 @@ UINT g_msgTaskbarCreated = 0;
 // ---- 高 Z-Band 系统界面（开始菜单/通知中心/搜索/任务管理器等）临时让出状态 ----
 HWND g_lastHoverRoot = nullptr;
 bool g_lastHoverHigherBand = false;
+bool g_onOtherDesktop = false;  // UAC / 锁屏等安全桌面切换时临时恢复系统光标
 uint64_t g_reapplyBlankAt = 0;  // 延迟一小拍重刷透明光标，避免系统刚切回时竞争
 
 // ---- 可选诊断统计（--log 启用且有活动时每 2 秒输出一行）----
@@ -521,10 +523,44 @@ bool IsPointOverHigherBandUi(POINT pt) {
   return above;
 }
 
+bool IsInputDesktopDefault() {
+  HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+  if (!desk) {
+    // 无法打开当前输入桌面（典型情形：UAC / 锁屏安全桌面）——视为已离开 Default 桌面。
+    return false;
+  }
+  wchar_t name[64]{};
+  DWORD needed = 0;
+  const bool ok = GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &needed) != FALSE;
+  CloseDesktop(desk);
+  return ok && _wcsicmp(name, L"Default") == 0;
+}
+
+void CheckInputDesktop(uint64_t now) {
+  if (!g_cursorHider.hidden()) return;
+  const bool away = !IsInputDesktopDefault();
+  if (away == g_onOtherDesktop) return;
+  g_onOtherDesktop = away;
+  DiagLog(L"[watch] input desktop %ls",
+          away ? L"switched away (e.g. UAC/lock)" : L"returned to Default");
+  if (away) {
+    if (!g_cursorHider.suspended()) {
+      g_cursorHider.Suspend();
+      HideCursorVisuals(now);
+      if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
+        g_arrayRenderer.SetKeepHeadVisible(false);
+      }
+    }
+  } else {
+    g_lastHoverRoot = nullptr;
+    g_lastHoverHigherBand = false;
+  }
+}
+
 void UpdateShellUiHover(POINT pt, uint64_t now) {
   if (!g_cursorHider.hidden()) return;
 
-  const bool overHigher = IsPointOverHigherBandUi(pt);
+  const bool overHigher = g_onOtherDesktop || IsPointOverHigherBandUi(pt);
   if (overHigher) {
     if (!g_cursorHider.suspended()) {
       g_cursorHider.Suspend();
@@ -539,6 +575,17 @@ void UpdateShellUiHover(POINT pt, uint64_t now) {
       g_arrayRenderer.SetKeepHeadVisible(true);
     }
     g_needRenderStationary = true;
+  }
+}
+
+void CALLBACK DesktopSwitchProc(HWINEVENTHOOK /*hook*/, DWORD /*event*/, HWND /*hwnd*/,
+                                LONG /*idObject*/, LONG /*idChild*/, DWORD /*eventThread*/,
+                                DWORD /*eventTime*/) {
+  const uint64_t now = QpcNow();
+  CheckInputDesktop(now);
+  if (!g_onOtherDesktop) {
+    POINT pt{};
+    if (GetCursorPos(&pt)) UpdateShellUiHover(pt, now);
   }
 }
 
@@ -774,6 +821,9 @@ void ReconcileCursor(uint64_t now) {
   if (!g_hostReady || g_deviceLost || g_topologyDirty || g_displayGuard.monitorCount() == 0) {
     return;
   }
+  CheckInputDesktop(now);
+  if (g_onOtherDesktop) return;
+
   CURSORINFO ci{};
   ci.cbSize = sizeof(ci);
   if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0 || !ci.hCursor) {
@@ -943,6 +993,10 @@ void LogStats(uint64_t now) {
 
 void ShutdownApp() {
   g_mouseHookReady = false;
+  if (g_desktopHook) {
+    UnhookWinEvent(g_desktopHook);
+    g_desktopHook = nullptr;
+  }
   if (g_mouseHook) {
     UnhookWindowsHookEx(g_mouseHook);
     g_mouseHook = nullptr;
@@ -1098,6 +1152,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
     if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
       g_arrayRenderer.SetKeepHeadVisible(g_cursorHider.isEffectivelyHidden());
     }
+    g_desktopHook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH,
+                                    nullptr, DesktopSwitchProc, 0, 0, WINEVENT_OUTOFCONTEXT);
   }
 
   if (!InstallMouseHook()) {
