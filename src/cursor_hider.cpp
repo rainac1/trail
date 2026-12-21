@@ -4,28 +4,66 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
 #include "diag.h"
 
 namespace {
 
-constexpr UINT kSystemCursorIds[] = {
-    OCR_NORMAL,       // 32512
-    OCR_IBEAM,        // 32513
-    OCR_WAIT,         // 32514
-    OCR_CROSS,        // 32515
-    OCR_UP,           // 32516
-    OCR_SIZENWSE,     // 32642
-    OCR_SIZENESW,     // 32643
-    OCR_SIZEWE,       // 32644
-    OCR_SIZENS,       // 32645
-    OCR_SIZEALL,      // 32646
-    OCR_NO,           // 32648
-    OCR_HAND,         // 32649
-    OCR_APPSTARTING,  // 32650
-    32651,            // IDC_HELP (OCR_HELP)
+struct SystemCursorEntry {
+  UINT oemId;
+  const wchar_t* regValueName;
 };
+
+constexpr SystemCursorEntry kSystemCursors[] = {
+    {OCR_NORMAL, L"Arrow"},
+    {OCR_IBEAM, L"IBeam"},
+    {OCR_WAIT, L"Wait"},
+    {OCR_CROSS, L"Crosshair"},
+    {OCR_UP, L"UpArrow"},
+    {OCR_SIZENWSE, L"SizeNWSE"},
+    {OCR_SIZENESW, L"SizeNESW"},
+    {OCR_SIZEWE, L"SizeWE"},
+    {OCR_SIZENS, L"SizeNS"},
+    {OCR_SIZEALL, L"SizeAll"},
+    {OCR_NO, L"No"},
+    {OCR_HAND, L"Hand"},
+    {OCR_APPSTARTING, L"AppStarting"},
+    {32651, L"Help"},  // IDC_HELP (OCR_HELP)
+};
+
+bool EndsWithAniInsensitive(const wchar_t* path) {
+  if (!path) return false;
+  const size_t len = std::wcslen(path);
+  return len >= 4 && _wcsicmp(path + len - 4, L".ani") == 0;
+}
+
+// 若注册表中对应系统光标指向 .ani 文件（且直接查询 OEM 共享句柄未返回多帧），
+// 则临时 LoadCursorFromFileW 加载并抓取全部动画帧。
+bool TryLoadAniFromRegistry(const wchar_t* regValueName, CursorAnimation& out) {
+  if (!regValueName) return false;
+  wchar_t rawPath[MAX_PATH]{};
+  DWORD rawBytes = sizeof(rawPath);
+  DWORD type = 0;
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", regValueName,
+                   RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, &type, rawPath,
+                   &rawBytes) != ERROR_SUCCESS) {
+    return false;
+  }
+  wchar_t expanded[MAX_PATH]{};
+  const DWORD n = ExpandEnvironmentStringsW(rawPath, expanded, MAX_PATH);
+  const wchar_t* finalPath = (n > 0 && n <= MAX_PATH) ? expanded : rawPath;
+  if (!EndsWithAniInsensitive(finalPath)) return false;
+
+  HCURSOR hAni = LoadCursorFromFileW(finalPath);
+  if (!hAni) return false;
+  CursorAnimation tmp;
+  const bool ok = CaptureCursorAnimation(hAni, tmp) && tmp.isAnimated();
+  DestroyCursor(hAni);
+  if (ok) out = std::move(tmp);
+  return ok;
+}
 
 HCURSOR CreateBlankCursor() {
   // 32x32 1bpp 全透明光标：AND 全 1，XOR 全 0（兼容所有驱动与 DPI 路径）。
@@ -180,20 +218,33 @@ bool SystemCursorHider::Hide() {
     }
   }
 
-  // 第一步：在修改任何系统光标之前，抓取并缓存每个标准 OEM 光标的句柄和原始位图。
-  originalBitmaps_.clear();
+  // 第一步：在修改任何系统光标之前，抓取并缓存每个标准 OEM 光标的句柄和原始帧序列（含动态 .ani）。
+  originalAnims_.clear();
   std::vector<std::pair<UINT, HCURSOR>> targets;
-  targets.reserve(sizeof(kSystemCursorIds) / sizeof(kSystemCursorIds[0]));
+  targets.reserve(sizeof(kSystemCursors) / sizeof(kSystemCursors[0]));
+  size_t aniCount = 0;
+  size_t aniFramesTotal = 0;
 
-  for (UINT id : kSystemCursorIds) {
+  for (const SystemCursorEntry& item : kSystemCursors) {
     HCURSOR hCur = static_cast<HCURSOR>(
-        LoadImageW(nullptr, MAKEINTRESOURCEW(id), IMAGE_CURSOR, 0, 0, LR_SHARED));
+        LoadImageW(nullptr, MAKEINTRESOURCEW(item.oemId), IMAGE_CURSOR, 0, 0, LR_SHARED));
     if (!hCur) continue;
-    CursorBitmap bmp;
-    if (CaptureCursorBitmap(hCur, bmp)) {
-      originalBitmaps_[hCur] = std::move(bmp);
+    CursorAnimation anim;
+    CaptureCursorAnimation(hCur, anim);
+    if (!anim.isAnimated()) {
+      CursorAnimation regAni;
+      if (TryLoadAniFromRegistry(item.regValueName, regAni)) {
+        anim = std::move(regAni);
+      }
     }
-    targets.emplace_back(id, hCur);
+    if (!anim.empty()) {
+      if (anim.isAnimated()) {
+        ++aniCount;
+        aniFramesTotal += anim.frames.size();
+      }
+      originalAnims_[hCur] = std::move(anim);
+    }
+    targets.emplace_back(item.oemId, hCur);
   }
 
   if (targets.empty()) {
@@ -224,8 +275,8 @@ bool SystemCursorHider::Hide() {
   }
 
   hidden_ = true;
-  DiagLog(L"[cursor_hider] hidden %zu system cursors (%zu bitmaps cached)", replaced,
-          originalBitmaps_.size());
+  DiagLog(L"[cursor_hider] hidden %zu system cursors (%zu cached, %zu animated / %zu frames)",
+          replaced, originalAnims_.size(), aniCount, aniFramesTotal);
   return true;
 }
 
@@ -235,7 +286,7 @@ void SystemCursorHider::Restore() {
     DiagLog(L"[cursor_hider] system cursors restored");
   }
   hidden_ = false;
-  originalBitmaps_.clear();
+  originalAnims_.clear();
   StopWatchdog();
   if (blankCursor_) {
     DestroyCursor(blankCursor_);
@@ -243,15 +294,15 @@ void SystemCursorHider::Restore() {
   }
 }
 
-bool SystemCursorHider::LookupOriginalBitmap(HCURSOR hCursor, CursorBitmap& out) const {
+bool SystemCursorHider::LookupOriginalAnimation(HCURSOR hCursor, CursorAnimation& out) const {
   if (!hidden_ || !hCursor) return false;
-  auto it = originalBitmaps_.find(hCursor);
-  if (it == originalBitmaps_.end()) return false;
+  auto it = originalAnims_.find(hCursor);
+  if (it == originalAnims_.end()) return false;
   out = it->second;
   return true;
 }
 
 bool SystemCursorHider::IsReplacedSystemCursor(HCURSOR hCursor) const {
   if (!hidden_ || !hCursor) return false;
-  return originalBitmaps_.find(hCursor) != originalBitmaps_.end();
+  return originalAnims_.find(hCursor) != originalAnims_.end();
 }

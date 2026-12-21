@@ -254,8 +254,9 @@ void BlurRenderer::Shutdown() {
   root_.Reset();
   target_.Reset();
   surface_.Reset();
-  cursorSrv_.Reset();
-  cursorTex_.Reset();
+  cursorFrames_.clear();
+  cursorFrameIdx_ = 0;
+  nextCursorFrameQpc_ = 0;
   blendOff_.Reset();
   rasterState_.Reset();
   sampler_.Reset();
@@ -402,6 +403,32 @@ HRESULT BlurRenderer::EnsureSurface(int needW, int needH) {
   return blurVisual_->SetContent(surface_.Get());
 }
 
+MotionBlur::CursorMetrics BlurRenderer::cursorMetrics() const {
+  if (!cursorFrames_.empty() && cursorFrameIdx_ < cursorFrames_.size()) {
+    return cursorFrames_[cursorFrameIdx_].metrics;
+  }
+  return cursorMetrics_;
+}
+
+uint64_t BlurRenderer::NextCursorFrameQpc() const {
+  if (!initialized_ || !visible_ || cursorFrames_.size() <= 1) return 0;
+  return nextCursorFrameQpc_;
+}
+
+bool BlurRenderer::AdvanceCursorFrame(uint64_t now) {
+  if (!initialized_ || !visible_ || cursorFrames_.size() <= 1 || nextCursorFrameQpc_ == 0) {
+    return false;
+  }
+  if (now < nextCursorFrameQpc_) return false;
+
+  cursorFrameIdx_ = (cursorFrameIdx_ + 1) % cursorFrames_.size();
+  const uint64_t dur = std::max<uint64_t>(1, cursorFrames_[cursorFrameIdx_].durationTicks);
+  // 若休眠/隐藏导致错过多个周期，直接对齐到 now + dur，避免连续追赶闪烁。
+  nextCursorFrameQpc_ =
+      (now >= nextCursorFrameQpc_ + dur) ? (now + dur) : (nextCursorFrameQpc_ + dur);
+  return true;
+}
+
 bool BlurRenderer::DeviceValid() {
   if (!initialized_ || !d3dDevice_) return false;
   const HRESULT reason = d3dDevice_->GetDeviceRemovedReason();
@@ -431,8 +458,9 @@ BlurRenderer::FrameResult BlurRenderer::SetMonitorGeometry(const RECT& windowRec
     spriteH_ = newH;
     cursorMetrics_ = MotionBlur::CursorMetrics{static_cast<float>(spriteW_),
                                                static_cast<float>(spriteH_), 0.0f, 0.0f};
-    cursorSrv_.Reset();
-    cursorTex_.Reset();
+    cursorFrames_.clear();
+    cursorFrameIdx_ = 0;
+    nextCursorFrameQpc_ = 0;
     hasCursorBitmap_ = false;
     if (needCursorReupload) *needCursorReupload = true;
   }
@@ -458,46 +486,70 @@ BlurRenderer::FrameResult BlurRenderer::SetMonitorGeometry(const RECT& windowRec
 }
 
 bool BlurRenderer::SetCursorBitmap(const CursorBitmap& bmp) {
-  if (!initialized_ || !d3dDevice_ || bmp.width <= 0 || bmp.height <= 0) return false;
+  CursorAnimation anim;
+  anim.frames.push_back(CursorFrame{bmp, 0u});
+  return SetCursorAnimation(anim, 0);
+}
 
-  int hotX = 0;
-  int hotY = 0;
+bool BlurRenderer::SetCursorAnimation(const CursorAnimation& anim, uint64_t now) {
+  if (!initialized_ || !d3dDevice_ || anim.empty()) return false;
+
+  std::vector<CursorGpuFrame> uploaded;
+  uploaded.reserve(anim.frames.size());
   std::vector<uint16_t> halfPixels;
-  BuildLinearPremulCursorHalf(bmp, spriteW_, spriteH_, hotX, hotY, halfPixels);
 
-  D3D11_TEXTURE2D_DESC desc{};
-  desc.Width = static_cast<UINT>(spriteW_);
-  desc.Height = static_cast<UINT>(spriteH_);
-  desc.MipLevels = 1;
-  desc.ArraySize = 1;
-  desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-  desc.SampleDesc.Count = 1;
-  desc.Usage = D3D11_USAGE_IMMUTABLE;
-  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  for (const CursorFrame& frame : anim.frames) {
+    if (frame.bitmap.width <= 0 || frame.bitmap.height <= 0) continue;
 
-  D3D11_SUBRESOURCE_DATA init{};
-  init.pSysMem = halfPixels.data();
-  init.SysMemPitch = static_cast<UINT>(spriteW_) * 8;
+    int hotX = 0;
+    int hotY = 0;
+    BuildLinearPremulCursorHalf(frame.bitmap, spriteW_, spriteH_, hotX, hotY, halfPixels);
 
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
-  HRESULT hr = d3dDevice_->CreateTexture2D(&desc, &init, &tex);
-  if (FAILED(hr)) {
-    LogHr(L"CreateTexture2D(cursor)", hr);
-    return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(spriteW_);
+    desc.Height = static_cast<UINT>(spriteH_);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = halfPixels.data();
+    init.SysMemPitch = static_cast<UINT>(spriteW_) * 8;
+
+    CursorGpuFrame gpuFrame;
+    HRESULT hr = d3dDevice_->CreateTexture2D(&desc, &init, &gpuFrame.tex);
+    if (FAILED(hr)) {
+      LogHr(L"CreateTexture2D(cursor)", hr);
+      return false;
+    }
+    hr = d3dDevice_->CreateShaderResourceView(gpuFrame.tex.Get(), nullptr, &gpuFrame.srv);
+    if (FAILED(hr)) {
+      LogHr(L"CreateSRV(cursor)", hr);
+      return false;
+    }
+    gpuFrame.metrics = MotionBlur::CursorMetrics{static_cast<float>(spriteW_),
+                                                 static_cast<float>(spriteH_),
+                                                 static_cast<float>(hotX),
+                                                 static_cast<float>(hotY)};
+    const uint32_t ms = (frame.durationMs > 0) ? frame.durationMs : 67u;
+    gpuFrame.durationTicks =
+        std::max<uint64_t>(1, static_cast<uint64_t>(ms) * qpcFreq_ / 1000ULL);
+    uploaded.push_back(std::move(gpuFrame));
   }
-  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
-  hr = d3dDevice_->CreateShaderResourceView(tex.Get(), nullptr, &srv);
-  if (FAILED(hr)) {
-    LogHr(L"CreateSRV(cursor)", hr);
-    return false;
-  }
 
-  cursorTex_ = std::move(tex);
-  cursorSrv_ = std::move(srv);
-  cursorMetrics_ = MotionBlur::CursorMetrics{static_cast<float>(spriteW_),
-                                             static_cast<float>(spriteH_),
-                                             static_cast<float>(hotX),
-                                             static_cast<float>(hotY)};
+  if (uploaded.empty()) return false;
+  cursorFrames_ = std::move(uploaded);
+  cursorFrameIdx_ = 0;
+  cursorMetrics_ = cursorFrames_[0].metrics;
+  if (cursorFrames_.size() > 1) {
+    const uint64_t baseNow = now ? now : QpcNow();
+    nextCursorFrameQpc_ = baseNow + cursorFrames_[0].durationTicks;
+  } else {
+    nextCursorFrameQpc_ = 0;
+  }
   hasCursorBitmap_ = true;
   return true;
 }
@@ -507,7 +559,7 @@ BlurRenderer::FrameResult BlurRenderer::Render(const MotionBlur::Path& path, boo
   if (!initialized_ || !dcompDevice_) return FrameResult::RecreateDevice;
   ResetFrameStats();
 
-  if (!hasCursorBitmap_ || !cursorSrv_ || !path.valid) {
+  if (!hasCursorBitmap_ || cursorFrames_.empty() || !path.valid) {
     if (visible_) {
       blurVisual_->SetVisible(FALSE);
       visible_ = false;
@@ -515,6 +567,8 @@ BlurRenderer::FrameResult BlurRenderer::Render(const MotionBlur::Path& path, boo
     }
     return FrameResult::Ok;
   }
+  const CursorGpuFrame& activeFrame = cursorFrames_[cursorFrameIdx_ % cursorFrames_.size()];
+  cursorMetrics_ = activeFrame.metrics;
 
   const int monW = static_cast<int>(rect_.right - rect_.left);
   const int monH = static_cast<int>(rect_.bottom - rect_.top);
@@ -615,7 +669,7 @@ BlurRenderer::FrameResult BlurRenderer::Render(const MotionBlur::Path& path, boo
     d3dCtx_->VSSetConstantBuffers(0, 1, cb_.GetAddressOf());
     d3dCtx_->PSSetShader(ps_.Get(), nullptr, 0);
     d3dCtx_->PSSetConstantBuffers(0, 1, cb_.GetAddressOf());
-    ID3D11ShaderResourceView* srvPtr = cursorSrv_.Get();
+    ID3D11ShaderResourceView* srvPtr = activeFrame.srv.Get();
     d3dCtx_->PSSetShaderResources(0, 1, &srvPtr);
     ID3D11SamplerState* sampPtr = sampler_.Get();
     d3dCtx_->PSSetSamplers(0, 1, &sampPtr);

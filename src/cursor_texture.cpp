@@ -1,5 +1,6 @@
 #include "cursor_texture.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -176,5 +177,58 @@ bool CaptureCursorBitmap(HCURSOR hCursor, CursorBitmap& out) {
   CursorBitmap tmp;
   if (!FetchCursorPixels(hCursor, tmp)) return false;
   out = std::move(tmp);
+  return true;
+}
+
+bool CaptureCursorAnimation(HCURSOR hCursor, CursorAnimation& out) {
+  if (!hCursor) return false;
+
+  using PfnGetCursorFrameInfo = HCURSOR(WINAPI*)(HCURSOR, LPCWSTR, int, DWORD*, int*);
+  static PfnGetCursorFrameInfo getFrameInfo = []() -> PfnGetCursorFrameInfo {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (!u32) return nullptr;
+    return reinterpret_cast<PfnGetCursorFrameInfo>(GetProcAddress(u32, "GetCursorFrameInfo"));
+  }();
+
+  if (getFrameInfo) {
+    DWORD jifRate = 0;
+    int totalSteps = 0;
+    HCURSOR f0 = getFrameInfo(hCursor, nullptr, 0, &jifRate, &totalSteps);
+    if (f0 && totalSteps > 1) {
+      constexpr int kMaxAnimFrames = 120;
+      const int clampedSteps = std::min(totalSteps, kMaxAnimFrames);
+      CursorAnimation anim;
+      anim.frames.reserve(static_cast<size_t>(clampedSteps));
+
+      for (int i = 0; i < clampedSteps; ++i) {
+        DWORD stepJif = 0;
+        int unusedCount = 0;
+        HCURSOR hStep = (i == 0) ? f0 : getFrameInfo(hCursor, nullptr, i, &stepJif, &unusedCount);
+        if (i == 0) stepJif = jifRate;
+        if (!hStep) continue;
+
+        CursorBitmap bmp;
+        // GetCursorFrameInfo 返回的是父光标持有的借用句柄，不可 DestroyCursor；
+        // CaptureCursorBitmap 内部会 CopyIcon 再销毁副本。
+        if (!CaptureCursorBitmap(hStep, bmp)) continue;
+
+        const uint32_t ms = (stepJif > 0)
+                                ? std::clamp<uint32_t>((stepJif * 1000u + 30u) / 60u, 16u, 5000u)
+                                : 67u;
+        anim.frames.push_back(CursorFrame{std::move(bmp), ms});
+      }
+
+      if (!anim.frames.empty()) {
+        out = std::move(anim);
+        return true;
+      }
+    }
+  }
+
+  CursorBitmap single;
+  if (!CaptureCursorBitmap(hCursor, single)) return false;
+  CursorAnimation anim;
+  anim.frames.push_back(CursorFrame{std::move(single), 0u});
+  out = std::move(anim);
   return true;
 }

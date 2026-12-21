@@ -29,9 +29,9 @@ class SystemCursorHider {
 
   bool hidden() const { return hidden_; }
 
-  // 尝试获取 hCursor 对应的原始位图（若是已隐藏的标准系统光标则返回缓存的原始位图，
-  // 否则返回 false 表示需要调用方自行 CaptureCursorBitmap）。
-  bool LookupOriginalBitmap(HCURSOR hCursor, CursorBitmap& out) const;
+  // 尝试获取 hCursor 对应的原始光标动画/位图（若是已隐藏的标准系统光标则返回缓存的
+  // 原始帧序列，否则返回 false 表示需要调用方自行 CaptureCursorAnimation）。
+  bool LookupOriginalAnimation(HCURSOR hCursor, CursorAnimation& out) const;
 
   // 判断 hCursor 是否为已被本类隐藏的标准系统光标句柄。
   bool IsReplacedSystemCursor(HCURSOR hCursor) const;
@@ -48,7 +48,7 @@ class SystemCursorHider {
 
   bool hidden_ = false;
   HCURSOR blankCursor_ = nullptr;
-  std::unordered_map<HCURSOR, CursorBitmap> originalBitmaps_;
+  std::unordered_map<HCURSOR, CursorAnimation> originalAnims_;
   HANDLE watchdogProcess_ = nullptr;
   HANDLE watchdogDoneEvent_ = nullptr;
 };

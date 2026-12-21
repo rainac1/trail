@@ -7,6 +7,7 @@
 #include <dxgi1_2.h>
 
 #include <cstdint>
+#include <vector>
 
 #include "cursor_texture.h"
 #include "motion_blur_math.h"
@@ -38,7 +39,12 @@ class BlurRenderer {
   bool ready() const { return initialized_; }
   bool DeviceValid();
 
-  MotionBlur::CursorMetrics cursorMetrics() const { return cursorMetrics_; }
+  MotionBlur::CursorMetrics cursorMetrics() const;
+  bool isCursorAnimated() const { return cursorFrames_.size() > 1; }
+  uint64_t NextCursorFrameQpc() const;
+  // 若当前已到下一动画帧时刻则切换索引并返回 true（零 GPU 上传）。
+  bool AdvanceCursorFrame(uint64_t now);
+
   const Stats& stats() const { return stats_; }
   void ResetFrameStats() {
     stats_.lastRasterTicks = 0;
@@ -50,6 +56,7 @@ class BlurRenderer {
   FrameResult SetMonitorGeometry(const RECT& windowRect, UINT dpi, bool advancedColor,
                                  bool* needCursorReupload);
   bool SetCursorBitmap(const CursorBitmap& bmp);
+  bool SetCursorAnimation(const CursorAnimation& anim, uint64_t now);
 
   // 根据已构建的运动模糊路径渲染到局部 Surface 并原子 Commit。
   FrameResult Render(const MotionBlur::Path& path, bool* committed);
@@ -79,8 +86,15 @@ class BlurRenderer {
   Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterState_;
   Microsoft::WRL::ComPtr<ID3D11BlendState> blendOff_;
 
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> cursorTex_;
-  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cursorSrv_;
+  struct CursorGpuFrame {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+    MotionBlur::CursorMetrics metrics{};
+    uint64_t durationTicks = 0;
+  };
+  std::vector<CursorGpuFrame> cursorFrames_;
+  size_t cursorFrameIdx_ = 0;
+  uint64_t nextCursorFrameQpc_ = 0;
 
   RECT rect_{};
   UINT dpi_ = 96;

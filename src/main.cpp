@@ -349,16 +349,20 @@ bool EnsureCursorBitmap(HCURSOR hCursor, uint64_t now) {
   if (hCursor == g_cursorHandle) return true;
   if (now < g_nextCursorRetryTicks) return false;
 
-  CursorBitmap bitmap;
-  bool captured = g_cursorHider.LookupOriginalBitmap(hCursor, bitmap);
+  CursorAnimation anim;
+  bool captured = g_cursorHider.LookupOriginalAnimation(hCursor, anim);
   if (!captured) {
-    captured = CaptureCursorBitmap(hCursor, bitmap);
+    captured = CaptureCursorAnimation(hCursor, anim);
   }
-  if (captured && g_renderer.SetCursorBitmap(bitmap)) {
+  if (captured && g_renderer.SetCursorAnimation(anim, now)) {
     g_cursorHandle = hCursor;
     g_nextCursorRetryTicks = 0;
     g_cursorCaptureFailureLogged = false;
     g_needRenderStationary = true;
+    if (anim.isAnimated()) {
+      DiagLog(L"[cursor] animated cursor %p loaded (%zu frames)",
+              reinterpret_cast<void*>(hCursor), anim.frames.size());
+    }
     return true;
   }
 
@@ -804,6 +808,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
 
     FlushPendingSamples(now);
 
+    // 动态光标帧推进（零 GPU 上传，仅切换预上传帧 SRV 下标；由高分辨率定时器精确唤醒）。
+    if (g_renderer.ready() && !g_deviceLost && !g_topologyDirty && g_cursorVisible) {
+      if (g_renderer.AdvanceCursorFrame(now)) {
+        RenderCurrentPath(now, /*allowTrail=*/!ActiveMonitorPaused());
+      }
+    }
+
     // 停顿到期后一次性将拖影收敛为清晰静止光标（无轮询 tick）。
     if (g_renderer.ready() && !g_deviceLost && !g_topologyDirty && g_cursorVisible) {
       if (activeExpiry != 0 && now >= activeExpiry) {
@@ -867,6 +878,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
       deadline = (nextRecreate == 0) ? now : std::min(deadline, nextRecreate);
     }
     if (activeExpiry != 0 && activeExpiry < deadline) deadline = activeExpiry;
+    const uint64_t nextAnimFrame = g_renderer.NextCursorFrameQpc();
+    if (nextAnimFrame != 0 && nextAnimFrame < deadline) deadline = nextAnimFrame;
     WaitForWork(deadline);
   }
 
