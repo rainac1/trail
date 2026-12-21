@@ -114,6 +114,7 @@ Path MakeStationary(float headX, float headY, const CursorMetrics& cursor) {
 void SampleHistory::Clear() {
   head_ = 0;
   count_ = 0;
+  smoothedIntervalTicks_ = 0;
 }
 
 void SampleHistory::Push(float x, float y, uint64_t qpc, bool warp) {
@@ -127,6 +128,18 @@ void SampleHistory::Push(float x, float y, uint64_t qpc, bool warp) {
     if (!warp && Dist(last.x, last.y, x, y) < kDuplicateEpsilon) {
       last.qpc = qpc;
       return;
+    }
+    const uint64_t dt = qpc - last.qpc;
+    // 用 EMA 跟踪连续采样间隔（忽略明显停顿），用于低回报率设备的无缝锚定与到期宽限。
+    if (!warp && dt > 0) {
+      if (smoothedIntervalTicks_ == 0) {
+        smoothedIntervalTicks_ = dt;
+      } else {
+        // 单次 dt 最多按当前平滑值的 4 倍计入，既过滤长时间停顿毛刺，
+        // 也能在从 1kHz 鼠标切到 125Hz 触控板时于数次采样内自然收敛。
+        const uint64_t clampedDt = std::min(dt, smoothedIntervalTicks_ * 4ULL);
+        smoothedIntervalTicks_ = (smoothedIntervalTicks_ * 3ULL + clampedDt) / 4ULL;
+      }
     }
   }
   if (count_ < kCapacity) {
@@ -143,12 +156,24 @@ uint64_t SampleHistory::LatestQpc() const {
   return buf_[(head_ + count_ - 1) % kCapacity].qpc;
 }
 
+uint64_t SampleHistory::EffectiveWindowTicks(uint64_t windowTicks) const {
+  if (windowTicks == 0) return 0;
+  // 仅当采样间隔已明显大于半帧（如 125Hz 触控板在 120Hz/240Hz 屏上）时附加轻度宽限，
+  // 避免在两采样之间过早塌缩成静止点；1kHz 鼠标下严格保持 windowTicks 不变。
+  if (smoothedIntervalTicks_ > windowTicks / 2ULL) {
+    const uint64_t withGrace = smoothedIntervalTicks_ + smoothedIntervalTicks_ / 4ULL;
+    const uint64_t clamped = std::min(withGrace, windowTicks * 2ULL);
+    return std::max(windowTicks, clamped);
+  }
+  return windowTicks;
+}
+
 uint64_t SampleHistory::NextExpiryQpc(uint64_t now, uint64_t windowTicks) const {
   if (count_ < 2 || windowTicks == 0) return 0;
+  const uint64_t effective = EffectiveWindowTicks(windowTicks);
   const RawSample& newest = buf_[(head_ + count_ - 1) % kCapacity];
-  // 一旦最后一次移动发生时间超过 windowTicks，整条拖影已经彻底收敛为静止光标。
-  if (now >= newest.qpc + windowTicks) return 0;
-  return newest.qpc + windowTicks;
+  if (now >= newest.qpc + effective) return 0;
+  return newest.qpc + effective;
 }
 
 Path BuildPath(const SampleHistory& history, uint64_t now, uint64_t windowTicks,
@@ -160,14 +185,16 @@ Path BuildPath(const SampleHistory& history, uint64_t now, uint64_t windowTicks,
     return MakeStationary(headX, headY, cursor);
   }
 
+  const uint64_t effectiveWindow = history.EffectiveWindowTicks(windowTicks);
   const uint64_t newestQpc = history.LatestQpc();
-  if (now >= newestQpc + windowTicks) {
+  if (now >= newestQpc + effectiveWindow) {
     return MakeStationary(headX, headY, cursor);
   }
 
   const uint64_t cutoff = (now > windowTicks) ? (now - windowTicks) : 0;
 
-  // 找到第一个 qpc >= cutoff 的样本下标；并留意它之前最近的一个样本（用于左边界插值）。
+  // 找到第一个 qpc >= cutoff 的样本下标；若因低回报率短暂抖动导致最新点刚好落到 cutoff 之前
+  //（但尚未超过 effectiveWindow），保留最新点作为终点以维持相邻帧首尾连续。
   const size_t n = history.size();
   size_t firstIn = n;
   for (size_t i = 0; i < n; ++i) {
@@ -176,24 +203,28 @@ Path BuildPath(const SampleHistory& history, uint64_t now, uint64_t windowTicks,
       break;
     }
   }
-
   if (firstIn == n) {
-    return MakeStationary(headX, headY, cursor);
+    firstIn = n - 1;
   }
 
   std::vector<TimeVert> raw;
   raw.reserve((n - firstIn) + 2);
 
-  // 左边界插值：若窗口前一个样本存在且紧邻连续，精确截断到 t = cutoff，
-  // 这样拖影尾部在移动/停下时都是逐像素丝滑缩短，不会整段突变消失。
+  // 起点锚定策略：
+  //   - 低回报率/稀疏采样（相邻间隔 >= 0.75 * windowTicks 或窗口内仅剩 1 点）：
+  //     直接从 prev 完整连接到 curr（仿照 KWin MotionBlurAnchor），绝不在 cutoff 处截断导致断开。
+  //   - 高回报率/密集采样（1kHz 鼠标）：维持精确的 t = cutoff 左边界线性插值截断。
   if (firstIn > 0) {
     const RawSample& prev = history.at(firstIn - 1);
     const RawSample& curr = history.at(firstIn);
-    if (!curr.warp && curr.qpc > prev.qpc && cutoff > prev.qpc && cutoff < curr.qpc) {
-      // 若 prev 到 curr 停顿超过 2 * windowTicks，说明刚从静止起步，不要把旧静止点拉进拖影。
-      if (curr.qpc - prev.qpc <= windowTicks * 2ULL) {
-        const double u = static_cast<double>(cutoff - prev.qpc) /
-                         static_cast<double>(curr.qpc - prev.qpc);
+    const uint64_t continuityLimit = windowTicks * 4ULL;
+    if (!curr.warp && curr.qpc > prev.qpc && (curr.qpc - prev.qpc) <= continuityLimit) {
+      const uint64_t gap = curr.qpc - prev.qpc;
+      const bool sparse = (gap * 4ULL >= windowTicks * 3ULL) || (n - firstIn <= 1);
+      if (sparse) {
+        raw.push_back(TimeVert{prev.x, prev.y, prev.qpc});
+      } else if (cutoff > prev.qpc && cutoff < curr.qpc) {
+        const double u = static_cast<double>(cutoff - prev.qpc) / static_cast<double>(gap);
         raw.push_back(TimeVert{
             static_cast<float>(prev.x + (curr.x - prev.x) * u),
             static_cast<float>(prev.y + (curr.y - prev.y) * u),

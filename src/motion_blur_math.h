@@ -66,9 +66,14 @@ class SampleHistory {
   // 返回最近一个采样点的 QPC 时间戳（无样本时返回 0）。
   uint64_t LatestQpc() const;
   // 返回最早可能仍影响快门窗的过期截止时刻（若仍有移动拖影）；完全静止返回 0。
+  // 对低回报率设备（如 125Hz 触控板）自动附带轻微平滑宽限，避免两帧间隔抖动期间闪回静止点。
   uint64_t NextExpiryQpc(uint64_t now, uint64_t windowTicks) const;
 
+  // 低回报率自适应连续期长度（高回报率鼠标下严格等于 windowTicks）。
+  uint64_t EffectiveWindowTicks(uint64_t windowTicks) const;
+
   size_t size() const { return count_; }
+  uint64_t smoothedIntervalTicks() const { return smoothedIntervalTicks_; }
   const RawSample& at(size_t logicalIdx) const {
     return buf_[(head_ + logicalIdx) % kCapacity];
   }
@@ -77,6 +82,7 @@ class SampleHistory {
   RawSample buf_[kCapacity]{};
   size_t head_ = 0;
   size_t count_ = 0;
+  uint64_t smoothedIntervalTicks_ = 0;
 };
 
 // 构建基于物理快门窗 [now - windowTicks, now] 的 1 帧运动模糊路径。

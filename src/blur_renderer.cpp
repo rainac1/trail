@@ -12,7 +12,7 @@
 
 namespace {
 
-constexpr int kMinSurfaceExtent = 128;
+constexpr int kMinSurfaceExtent = 256;
 constexpr int kSurfaceBucketAlign = 64;
 
 struct alignas(16) GatherCBData {
@@ -375,8 +375,11 @@ HRESULT BlurRenderer::EnsureSurface(int needW, int needH) {
   needH = std::min(needH, maxH);
   if (surface_ && surfCapW_ >= needW && surfCapH_ >= needH) return S_OK;
 
-  const int newW = std::min(maxW, std::max(kMinSurfaceExtent, AlignUp(needW, kSurfaceBucketAlign)));
-  const int newH = std::min(maxH, std::max(kMinSurfaceExtent, AlignUp(needH, kSurfaceBucketAlign)));
+  // 单调只扩不缩，避免横/竖交替快甩时反复缩小另一边导致高频 CreateSurface 重建。
+  const int targetW = std::max(surfCapW_, needW);
+  const int targetH = std::max(surfCapH_, needH);
+  const int newW = std::min(maxW, std::max(kMinSurfaceExtent, AlignUp(targetW, kSurfaceBucketAlign)));
+  const int newH = std::min(maxH, std::max(kMinSurfaceExtent, AlignUp(targetH, kSurfaceBucketAlign)));
 
   Microsoft::WRL::ComPtr<IDCompositionSurface> created;
   const HRESULT hr = dcompDevice_->CreateSurface(static_cast<UINT>(newW), static_cast<UINT>(newH),
