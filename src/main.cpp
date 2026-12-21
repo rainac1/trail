@@ -45,7 +45,6 @@ constexpr UINT kCursorRetryMs = 100;
 constexpr UINT kTopologyDebounceMs = 150;
 constexpr UINT kRecreateInitialBackoffMs = 500;
 constexpr UINT kRecreateMaxBackoffMs = 15000;
-constexpr UINT kShellUiResumeDelayMs = 150;
 constexpr uint32_t kPendingCapacity = 256;
 const wchar_t* const kWindowClass = L"TrailOverlay";
 const wchar_t* const kInstanceMutex = L"Local\\TrailOverlaySingleInstance";
@@ -117,7 +116,6 @@ UINT g_msgTaskbarCreated = 0;
 // ---- 高 Z-Band 系统界面（开始菜单/通知中心/搜索/任务管理器等）临时让出状态 ----
 HWND g_lastHoverRoot = nullptr;
 bool g_lastHoverHigherBand = false;
-uint64_t g_resumeAtQpc = 0;
 uint64_t g_reapplyBlankAt = 0;  // 延迟一小拍重刷透明光标，避免系统刚切回时竞争
 
 // ---- 可选诊断统计（--log 启用且有活动时每 2 秒输出一行）----
@@ -528,7 +526,6 @@ void UpdateShellUiHover(POINT pt, uint64_t now) {
 
   const bool overHigher = IsPointOverHigherBandUi(pt);
   if (overHigher) {
-    g_resumeAtQpc = 0;
     if (!g_cursorHider.suspended()) {
       g_cursorHider.Suspend();
       HideCursorVisuals(now);
@@ -537,16 +534,11 @@ void UpdateShellUiHover(POINT pt, uint64_t now) {
       }
     }
   } else if (g_cursorHider.suspended()) {
-    if (g_resumeAtQpc == 0) {
-      g_resumeAtQpc = now + MsToTicks(kShellUiResumeDelayMs);
-    } else if (now >= g_resumeAtQpc) {
-      g_resumeAtQpc = 0;
-      g_cursorHider.Resume();
-      if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
-        g_arrayRenderer.SetKeepHeadVisible(true);
-      }
-      g_needRenderStationary = true;
+    g_cursorHider.Resume();
+    if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
+      g_arrayRenderer.SetKeepHeadVisible(true);
     }
+    g_needRenderStationary = true;
   }
 }
 
@@ -1163,20 +1155,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
       }
     }
 
-    // 处理离开高 Z-Band 界面后的延迟恢复隐藏（150ms 回滞防边缘闪烁）。
-    if (g_resumeAtQpc != 0 && now >= g_resumeAtQpc) {
-      POINT pt{};
-      if (GetCursorPos(&pt)) {
-        const bool wasSuspended = g_cursorHider.suspended();
-        UpdateShellUiHover(pt, now);
-        if (wasSuspended && !g_cursorHider.suspended()) {
-          ReconcileCursor(now);
-        }
-      } else {
-        g_resumeAtQpc = 0;
-      }
-    }
-
     FlushPendingSamples(now);
 
     // 动态光标帧推进（仅 blur/both 模式；零 GPU 上传，由高分辨率定时器精确唤醒）。
@@ -1298,7 +1276,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
     }
     if (blurExpiry != 0 && blurExpiry < deadline) deadline = blurExpiry;
     if (g_reapplyBlankAt != 0 && g_reapplyBlankAt < deadline) deadline = g_reapplyBlankAt;
-    if (g_resumeAtQpc != 0 && g_resumeAtQpc < deadline) deadline = g_resumeAtQpc;
     if (g_cfg.usesBlur() && g_blurRenderer.ready() && !g_cursorHider.suspended()) {
       const uint64_t nextAnim = g_blurRenderer.NextCursorFrameQpc();
       if (nextAnim != 0 && nextAnim < deadline) deadline = nextAnim;
