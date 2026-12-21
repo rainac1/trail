@@ -2,65 +2,64 @@
 
 English | [中文](README.zh-CN.md)
 
-A transparent Windows overlay that renders a single-frame cursor trail, drawing every mouse sample within the frame without discarding intermediate sample data to improve click accuracy.
+Windows transparent overlay rendering single-frame intra-frame cursor motion blur (default) and/or discrete cursor trails without dropping intermediate mouse samples and without synchronizing to DWM's vsync cadence.
 
-Multi-monitor & dynamic topology: only a single overlay window is maintained system-wide, following
-the cursor's current monitor (keeping non-active monitors free of topmost overlays so video playback
-keeps hardware planes/MPO). Mixed resolutions, refresh rates, and per-monitor DPI scaling are
-supported, and monitor hot-plugging or display/DPI/refresh-rate changes adapt automatically without
-restarting.
-
-While running, it passively monitors DWM's actual frame timing **independently for each monitor**
-via DirectComposition frame statistics: when a monitor deviates from its own baseline (for example,
-video playback triggering VRR or sustained DWM frame drops), the overlay pauses and hides on that
-monitor without affecting other monitors, and resumes automatically once timing stabilizes.
+- **Three rendering modes**: `blur` (default single-pass Slab-Clipped Multi-Tap Gather motion blur with `.ani` animated cursor playback), `array` (original discrete cursor trail with trailing-zero geometric opacity), and `both` (shared D3D11/DComp device and single `Commit`, with `array` underneath and `blur` on top).
+- **Safe system cursor hiding**: `blur` and `both` hide standard OEM system cursors by default and render the cursor cleanly via the overlay (crisp 1-tap at rest, continuous linear-light integral while moving). Original static/animated cursors are backed up before replacement, with restore safeguards on exit, `atexit`, unhandled exceptions, console Ctrl signals, and a lightweight watchdog child process (`--restore-cursors` is also available for manual recovery). `array` leaves the hardware cursor visible by default.
+- **Multi-monitor, mixed DPI, and dynamic topology**: Maintains a single overlay window following the cursor across monitors. Per-monitor DirectComposition frame statistics passively detect VRR or sustained drops: when the system cursor is visible the overlay hides on the paused monitor; when hidden, the blur trail clears to a crisp stationary cursor so the pointer never disappears.
+- **Color management**: HDR / Windows 11 ACM monitors blend natively in linear scRGB; SDR monitors apply two-endpoint inverse-gamma compensation directly in the shader/bake pass without desktop readback.
 
 ## Build
 
-Requirements: Windows 11 (21H2+), Visual Studio 2022+ ("Desktop development with C++" with Windows 11 SDK 10.0.22000+), CMake 3.16+.
+Prerequisites: Windows 11 (21H2+), Visual Studio 2022+ ("Desktop development with C++" workload with Windows 11 SDK including `fxc.exe`), CMake 3.16+.
 
 ```bat
 build.bat            REM Release
 build.bat Debug      REM Debug
 ```
 
-Output: `build\trail.exe` (Ninja) or `build\Release\trail.exe` (MSBuild).
+Output: `build\trail.exe` (Ninja) or `build\Release\trail.exe` (MSBuild). HLSL shaders are precompiled at build time with `fxc.exe` and embedded into the binary.
 
-## Run
+## Configuration & Run
+
+Supports an **optional `trail.ini`** next to `trail.exe` and **CLI flags** (CLI overrides `trail.ini`).
 
 ```bat
 build\trail.exe
-build\trail.exe --sprites 96
+build\trail.exe --mode both --blur-opacity 1.2 --log
+build\trail.exe --mode array --sprites 96
+build\trail.exe --restore-cursors
 ```
 
-| Option | Meaning |
-|---|---|
-| `--sprites <n>` | max number of trail points shown at once (default 64) |
-| `--opacity-base <val>` | geometric base for trailing-zero graded opacity (`level = ctz(k) + 1`, linear opacity `1 / base^level`; default `1.618`, `1` for uniform opacity) |
-| `--log` | enable diagnostic logging to `trail.log` next to the executable (off by default) |
+| CLI Flag | `trail.ini` Key (`[Trail]`) | Default | Description |
+| --- | --- | --- | --- |
+| `--mode <array\|blur\|both>` | `mode` | `blur` | Rendering mode |
+| `--hide-cursor` / `--no-hide-cursor` | `hide_cursor` (`auto`/`true`/`false`) | per mode | Explicit flag wins; default on in `blur`/`both`, off in `array` |
+| `--blur-opacity <val>` | `blur_opacity` | `1.0` | Motion blur opacity multiplier (`0.0..8.0`, clamped `<= 1.0` when stationary) |
+| `--window-scale <val>` | `window_scale` | `1.0` | Shutter window multiplier vs monitor frame period `T_base` (`0.1..4.0`) |
+| `--sprites <n>` | `sprites` | `64` | Max concurrently visible discrete trail sprites (`1..512`) |
+| `--opacity-base <val>` | `opacity_base` | `1.618` | Trailing-zero geometric opacity base (`1.0..100.0`, `1` disables) |
+| `--log` | `log` | off | Write diagnostic log to `trail.log` next to `trail.exe` |
+| `--restore-cursors` | — | — | Immediately restore system cursors via `SPI_SETCURSORS` and exit |
+| `--help` | — | — | Show help text |
 
-Quit with `Ctrl+Alt+Q` (exits immediately if the hotkey is already in use; single-instance only).
+Example `trail.ini`:
 
-## Known limitations
+```ini
+[Trail]
+mode=blur
+hide_cursor=auto
+blur_opacity=1.0
+window_scale=1.0
+sprites=64
+opacity_base=1.618
+log=false
+```
 
-- **Crossing a monitor boundary clears the previous monitor's remaining trail.** To avoid keeping
-  multiple full-screen topmost windows that can degrade video composition, the app moves a single
-  overlay window to the cursor's current monitor, dropping the remaining sub-frame tail on the
-  previous monitor when crossing over.
-- **At most 64 trail points at once.** With a high-polling-rate mouse on a lower refresh rate, the
-  oldest points may be dropped early; if the trail looks shorter than the cursor's actual movement,
-  raise `--sprites`.
-- **During continuous movement past `--sprites` samples, the newest part of the trail can
-  occasionally be covered by older points**; pausing resets the order, and at a one-frame lifetime
-  it is barely visible.
-- **A GPU driver reset, sleep/resume, or a similar event can make the whole trail disappear**;
-  the program recovers automatically, with a short blank period.
-- **A DirectX 11-capable GPU is required, and Windows desktop composition must stay enabled**
-  (it is on by default).
+Press `Ctrl+Alt+Q` to quit (exits immediately if the hotkey is already registered; single-instance only).
 
-## Log
+## Known Limitations
 
-File logging is off by default. Pass `--log` to write `trail.log` next to the executable (readable
-while the program is running) for startup failures, automatic recovery after a GPU problem,
-display changes, and active-window stats. Set `TRAIL_NO_UI=1` to suppress the message box on
-startup failure.
+- **Custom application cursors**: `SetSystemCursor` only replaces standard OEM system cursors; custom cursors created by apps/games remain visible while the overlay falls back to capturing them.
+- **Brief clear on monitor switch**: Only one overlay window follows the cursor to avoid pinning fullscreen topmost windows on idle monitors.
+- **Requires DirectX 11 hardware GPU and Desktop Window Manager composition enabled**.

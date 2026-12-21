@@ -242,9 +242,69 @@ void BakeLevelPixels(const LinearCursor& src, double alphaLevel, bool advancedCo
 
 bool OverlayRenderer::Initialize(HWND hwnd, const RECT& windowRect, UINT dpi, int maxSprites,
                                  uint64_t qpcFreq, bool advancedColor, double opacityBase) {
-  Shutdown();  // 可直接用于重建：先释放上一次创建的全部对象
-
+  Shutdown();
   if (!hwnd || maxSprites < 1 || qpcFreq == 0) return false;
+
+  auto fail = [&]() {
+    Shutdown();
+    return false;
+  };
+
+  // 仅使用硬件加速设备。
+  const UINT deviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+  D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_11_0;
+  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, deviceFlags, nullptr,
+                                 0, D3D11_SDK_VERSION, &d3dDevice_, &featureLevel, nullptr);
+  if (FAILED(hr)) {
+    LogHr(L"D3D11 hardware device", hr);
+    return fail();
+  }
+  LogAdapterDiagnostics(d3dDevice_.Get());
+  DiagLog(L"[diag] D3D feature level: 0x%04X", static_cast<unsigned>(featureLevel));
+  d3dDevice_->GetImmediateContext(&d3dCtx_);
+
+  Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+  hr = d3dDevice_.As(&dxgiDevice);
+  if (FAILED(hr)) {
+    LogHr(L"device->IDXGIDevice QI", hr);
+    return fail();
+  }
+
+  hr = DCompositionCreateDevice3(dxgiDevice.Get(), IID_PPV_ARGS(&dcompDevice_));
+  if (FAILED(hr)) {
+    LogHr(L"DCompositionCreateDevice3", hr);
+    return fail();
+  }
+  hr = dcompDevice_->CreateTargetForHwnd(hwnd, TRUE, &target_);
+  if (FAILED(hr)) {
+    LogHr(L"CreateTargetForHwnd", hr);
+    return fail();
+  }
+  ownsDevice_ = true;
+
+  if (!InitializeShared(d3dDevice_.Get(), d3dCtx_.Get(), dcompDevice_.Get(), nullptr, windowRect,
+                        dpi, maxSprites, qpcFreq, advancedColor, opacityBase)) {
+    return fail();
+  }
+  return true;
+}
+
+bool OverlayRenderer::InitializeShared(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dCtx,
+                                       IDCompositionDesktopDevice* dcompDevice,
+                                       IDCompositionVisual2* parentRoot, const RECT& windowRect,
+                                       UINT dpi, int maxSprites, uint64_t qpcFreq,
+                                       bool advancedColor, double opacityBase) {
+  const bool standaloneInit = (parentRoot == nullptr && target_ != nullptr);
+  if (!standaloneInit) Shutdown();
+
+  if (!d3dDevice || !d3dCtx || !dcompDevice || maxSprites < 1 || qpcFreq == 0) return false;
+
+  d3dDevice_ = d3dDevice;
+  d3dCtx_ = d3dCtx;
+  dcompDevice_ = dcompDevice;
+  parentRoot_ = parentRoot;
+  ownsDevice_ = standaloneInit;
+
   rect_ = windowRect;
   qpcFreq_ = qpcFreq;
   advancedColor_ = advancedColor;
@@ -281,46 +341,20 @@ bool OverlayRenderer::Initialize(HWND hwnd, const RECT& windowRect, UINT dpi, in
     return false;
   };
 
-  // 仅使用硬件加速设备。
-  const UINT deviceFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-  D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_11_0;
-  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, deviceFlags, nullptr,
-                                 0, D3D11_SDK_VERSION, &d3dDevice_, &featureLevel, nullptr);
-  if (FAILED(hr)) {
-    LogHr(L"D3D11 hardware device", hr);
-    return fail();
-  }
-  LogAdapterDiagnostics(d3dDevice_.Get());
-  DiagLog(L"[diag] D3D feature level: 0x%04X", static_cast<unsigned>(featureLevel));
-  d3dDevice_->GetImmediateContext(&d3dCtx_);
-
-  Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
-  hr = d3dDevice_.As(&dxgiDevice);
-  if (FAILED(hr)) {
-    LogHr(L"device->IDXGIDevice QI", hr);
-    return fail();
-  }
-
-  // 必须用 DCompositionCreateDevice3：基础版 DCompositionCreateDevice 创建出来的
-  // visual 只暴露 Visual 基接口，QI 不到 IDCompositionVisual3（SetVisible / SetOpacity）。
-  hr = DCompositionCreateDevice3(dxgiDevice.Get(), IID_PPV_ARGS(&dcompDevice_));
-  if (FAILED(hr)) {
-    LogHr(L"DCompositionCreateDevice3", hr);
-    return fail();
-  }
-  hr = dcompDevice_->CreateTargetForHwnd(hwnd, TRUE, &target_);
-  if (FAILED(hr)) {
-    LogHr(L"CreateTargetForHwnd", hr);
-    return fail();
-  }
-  hr = dcompDevice_->CreateVisual(&root_);
+  HRESULT hr = dcompDevice_->CreateVisual(&root_);
   if (FAILED(hr)) {
     LogHr(L"CreateVisual(root)", hr);
     return fail();
   }
-  hr = target_->SetRoot(root_.Get());
+  if (parentRoot_) {
+    // 挂在宿主根视觉底层（insertAbove=FALSE, referenceVisual=NULL? 注意 DComp NULL+FALSE 为最顶层；
+    // 调用方确保先初始化 OverlayRenderer 再初始化 BlurRenderer，从而保证 array 在下、blur 在上）。
+    hr = parentRoot_->AddVisual(root_.Get(), FALSE, nullptr);
+  } else {
+    hr = target_->SetRoot(root_.Get());
+  }
   if (FAILED(hr)) {
-    LogHr(L"SetRoot", hr);
+    LogHr(parentRoot_ ? L"parentRoot->AddVisual(arrayRoot)" : L"SetRoot", hr);
     return fail();
   }
 
@@ -364,10 +398,12 @@ bool OverlayRenderer::Initialize(HWND hwnd, const RECT& windowRect, UINT dpi, in
     slots_.push_back(std::move(slot));
   }
 
-  hr = dcompDevice_->Commit();
-  if (FAILED(hr)) {
-    LogHr(L"Commit (init)", hr);
-    return fail();
+  if (ownsDevice_) {
+    hr = dcompDevice_->Commit();
+    if (FAILED(hr)) {
+      LogHr(L"Commit (init)", hr);
+      return fail();
+    }
   }
 
   head_ = 0;
@@ -386,15 +422,21 @@ bool OverlayRenderer::Initialize(HWND hwnd, const RECT& windowRect, UINT dpi, in
 void OverlayRenderer::Shutdown() {
   // 先解绑视觉树与根，再释放（视觉 -> 根 -> 目标 -> surface -> DComp 设备 -> D3D），
   // 避免 DWM 仍引用已释放的内容。
-  if (target_) target_->SetRoot(nullptr);
+  if (ownsDevice_ && target_) {
+    target_->SetRoot(nullptr);
+  } else if (parentRoot_ && root_) {
+    parentRoot_->RemoveVisual(root_.Get());
+  }
   slots_.clear();
   root_.Reset();
+  parentRoot_.Reset();
   target_.Reset();
   levelSurfaces_.clear();
   levelAlphas_.clear();
   dcompDevice_.Reset();
   d3dCtx_.Reset();
   d3dDevice_.Reset();
+  ownsDevice_ = true;
 
   seqMask_ = 0;
   seq_ = 0;
@@ -505,7 +547,8 @@ void OverlayRenderer::SetTrailLifetimeMs(double ms) {
 OverlayRenderer::FrameResult OverlayRenderer::SetMonitorGeometry(const RECT& windowRect, UINT dpi,
                                                                  double trailMs,
                                                                  bool advancedColor,
-                                                                 bool* needCursorReupload) {
+                                                                 bool* needCursorReupload,
+                                                                 bool autoCommit) {
   if (needCursorReupload) *needCursorReupload = false;
   if (!initialized_ || !dcompDevice_) return FrameResult::RecreateDevice;
 
@@ -539,17 +582,17 @@ OverlayRenderer::FrameResult OverlayRenderer::SetMonitorGeometry(const RECT& win
     hotY_ = 0;
     hasCursorBitmap_ = false;
     if (needCursorReupload) *needCursorReupload = true;
-    return CommitNow(nullptr);
+    return autoCommit ? CommitNow(nullptr) : FrameResult::Ok;
   }
 
   if (colorChanged) {
     ResetSlotBindings();
     hasCursorBitmap_ = false;
     if (needCursorReupload) *needCursorReupload = true;
-    return CommitNow(nullptr);
+    return autoCommit ? CommitNow(nullptr) : FrameResult::Ok;
   }
 
-  return hadLive ? CommitNow(nullptr) : FrameResult::Ok;
+  return (hadLive && autoCommit) ? CommitNow(nullptr) : FrameResult::Ok;
 }
 
 void OverlayRenderer::LogFailureOnce(const wchar_t* step, HRESULT hr) {
@@ -559,7 +602,7 @@ void OverlayRenderer::LogFailureOnce(const wchar_t* step, HRESULT hr) {
           static_cast<unsigned>(hr));
 }
 
-bool OverlayRenderer::SetCursorBitmap(const CursorBitmap& bmp) {
+bool OverlayRenderer::SetCursorBitmap(const CursorBitmap& bmp, bool autoCommit) {
   if (!initialized_ || !dcompDevice_ || levelSurfaces_.empty()) return false;
   if (bmp.width <= 0 || bmp.height <= 0) return false;
 
@@ -584,11 +627,12 @@ bool OverlayRenderer::SetCursorBitmap(const CursorBitmap& bmp) {
 
   // 光标形状/热点已变：只隐藏当前活跃槽位，避免旧尾迹用新图形错位闪现。
   HideVisibleSlots();
-  return CommitNow(nullptr) == FrameResult::Ok;
+  return autoCommit ? (CommitNow(nullptr) == FrameResult::Ok) : true;
 }
 
 OverlayRenderer::FrameResult OverlayRenderer::Update(const Sample* samples, uint32_t count,
-                                                     uint64_t now, bool* committed) {
+                                                     uint64_t now, bool* committed,
+                                                     bool autoCommit) {
   if (committed) *committed = false;
   if (!initialized_) return FrameResult::RecreateDevice;
   if (!hasCursorBitmap_ || slots_.empty()) return FrameResult::Ok;
@@ -657,6 +701,10 @@ OverlayRenderer::FrameResult OverlayRenderer::Update(const Sample* samples, uint
   }
 
   if (!dirty) return FrameResult::Ok;
+  if (!autoCommit) {
+    if (committed) *committed = true;
+    return FrameResult::Ok;
+  }
   return CommitNow(committed);
 }
 
@@ -683,9 +731,10 @@ OverlayRenderer::FrameResult OverlayRenderer::CommitNow(bool* committed) {
 
 bool OverlayRenderer::HideExpired(uint64_t now) {
   if (trailTicks_ == 0 || live_ == 0) return false;
+  const int minLive = keepHeadVisible_ ? 1 : 0;
   const int n = static_cast<int>(slots_.size());
   bool dirty = false;
-  while (live_ > 0) {
+  while (live_ > minLive) {
     Slot& slot = slots_[static_cast<size_t>(head_)];
     if (now < slot.bornQpc + trailTicks_) break;
     slot.visual->SetVisible(FALSE);
@@ -719,19 +768,24 @@ void OverlayRenderer::HideVisibleSlots() {
 }
 
 uint64_t OverlayRenderer::NextExpiryQpc() const {
-  if (!initialized_ || trailTicks_ == 0 || live_ == 0) return 0;
+  if (!initialized_ || trailTicks_ == 0 || live_ <= (keepHeadVisible_ ? 1 : 0)) return 0;
   return slots_[static_cast<size_t>(head_)].bornQpc + trailTicks_;
 }
 
-OverlayRenderer::FrameResult OverlayRenderer::Expire(uint64_t now, bool* committed) {
+OverlayRenderer::FrameResult OverlayRenderer::Expire(uint64_t now, bool* committed,
+                                                     bool autoCommit) {
   if (committed) *committed = false;
   if (!initialized_ || !dcompDevice_) return FrameResult::RecreateDevice;
   if (!HideExpired(now)) return FrameResult::Ok;
+  if (!autoCommit) {
+    if (committed) *committed = true;
+    return FrameResult::Ok;
+  }
   return CommitNow(committed);
 }
 
-void OverlayRenderer::HideAll() {
+void OverlayRenderer::HideAll(bool autoCommit) {
   if (!initialized_ || !dcompDevice_ || live_ == 0) return;
   HideVisibleSlots();
-  CommitNow(nullptr);  // 尽力而为：失败由看门狗/下次 Update 兜住
+  if (autoCommit) CommitNow(nullptr);  // 尽力而为：失败由看门狗/下次 Update 兜住
 }

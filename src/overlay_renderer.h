@@ -48,9 +48,17 @@ class OverlayRenderer {
   // advancedColor：当前屏是否处于 HDR/ACM 线性合成模式；opacityBase：几何分级底数（>= 1.0）。
   bool Initialize(HWND hwnd, const RECT& windowRect, UINT dpi, int maxSprites, uint64_t qpcFreq,
                   bool advancedColor = false, double opacityBase = kDefaultOpacityBase);
+  // 共享宿主的 D3D11/DComp 设备与根视觉（用于 both 模式：与动态模糊共用同一目标与 Commit）。
+  bool InitializeShared(ID3D11Device* d3dDevice, ID3D11DeviceContext* d3dCtx,
+                        IDCompositionDesktopDevice* dcompDevice, IDCompositionVisual2* parentRoot,
+                        const RECT& windowRect, UINT dpi, int maxSprites, uint64_t qpcFreq,
+                        bool advancedColor = false, double opacityBase = kDefaultOpacityBase);
   void Shutdown();
 
   bool ready() const { return initialized_; }
+
+  // 隐藏系统光标模式下设为 true：过期回收时保留最新一槽（0 级清晰光标），避免静止后消失。
+  void SetKeepHeadVisible(bool keep) { keepHeadVisible_ = keep; }
 
   // 设备是否仍然有效。DirectComposition 在设备丢失时会向合成其内容的窗口发送 WM_PAINT。
   bool DeviceValid();
@@ -61,7 +69,8 @@ class OverlayRenderer {
   // 切换叠加层所在显示器的几何、DPI、尾迹寿命与色彩模式（隐藏旧尾迹；若目标 DPI 导致光标
   // 像素尺寸变化或 HDR/ACM 状态切换，则重建/重置 surface 并将 *needCursorReupload 置为 true）。
   FrameResult SetMonitorGeometry(const RECT& windowRect, UINT dpi, double trailMs,
-                                 bool advancedColor, bool* needCursorReupload);
+                                 bool advancedColor, bool* needCursorReupload,
+                                 bool autoCommit = true);
 
   // 当前可见的采样点视觉数量（诊断用）。
   int liveSprites() const { return live_; }
@@ -74,16 +83,17 @@ class OverlayRenderer {
   uint64_t NextExpiryQpc() const;
 
   // 上传光标贴图（形状变化时调用），在线性光空间按窗口 DPI 缩放并烘焙各级贴图。
-  bool SetCursorBitmap(const CursorBitmap& bmp);
+  bool SetCursorBitmap(const CursorBitmap& bmp, bool autoCommit = true);
 
-  // 批量处理新增采样点并隐藏已过期槽位；只有确有变化时才 Commit。
-  FrameResult Update(const Sample* samples, uint32_t count, uint64_t now, bool* committed);
+  // 批量处理新增采样点并隐藏已过期槽位；只有确有变化时才 Commit（autoCommit=false 时由宿主统一提交）。
+  FrameResult Update(const Sample* samples, uint32_t count, uint64_t now, bool* committed,
+                     bool autoCommit = true);
 
   // 隐藏所有已到期的槽位；有变化时 Commit。由到期定时器调用。
-  FrameResult Expire(uint64_t now, bool* committed);
+  FrameResult Expire(uint64_t now, bool* committed, bool autoCommit = true);
 
   // 立即隐藏所有可见视觉并提交（光标不可见时调用）。
-  void HideAll();
+  void HideAll(bool autoCommit = true);
 
  private:
   struct Slot {
@@ -112,7 +122,10 @@ class OverlayRenderer {
   // IDCompositionVisual3（基础版 DCompositionCreateDevice 只给得到 Visual 基接口）。
   Microsoft::WRL::ComPtr<IDCompositionDesktopDevice> dcompDevice_;
   Microsoft::WRL::ComPtr<IDCompositionTarget> target_;
+  Microsoft::WRL::ComPtr<IDCompositionVisual2> parentRoot_;
   Microsoft::WRL::ComPtr<IDCompositionVisual2> root_;
+  bool ownsDevice_ = true;
+  bool keepHeadVisible_ = false;
   std::vector<Microsoft::WRL::ComPtr<IDCompositionSurface>> levelSurfaces_;
   std::vector<float> levelAlphas_;
   std::vector<Slot> slots_;  // FIFO 环形槽位：可见区间为 [head_, head_ + live_) mod N
