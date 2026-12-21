@@ -30,7 +30,10 @@ constexpr SystemCursorEntry kSystemCursors[] = {
     {OCR_NO, L"No"},
     {OCR_HAND, L"Hand"},
     {OCR_APPSTARTING, L"AppStarting"},
-    {32651, L"Help"},  // IDC_HELP (OCR_HELP)
+    {32651, L"Help"},    // IDC_HELP (OCR_HELP)
+    {32631, L"NWPen"},   // Hand-writing pen cursor
+    {32671, L"Pin"},     // Windows 10/11 Pin cursor
+    {32672, L"Person"},  // Windows 10/11 Person cursor
 };
 
 bool EndsWithAniInsensitive(const wchar_t* path) {
@@ -220,6 +223,7 @@ bool SystemCursorHider::Hide() {
 
   // 第一步：在修改任何系统光标之前，抓取并缓存每个标准 OEM 光标的句柄和原始帧序列（含动态 .ani）。
   originalAnims_.clear();
+  replacedOemIds_.clear();
   std::vector<std::pair<UINT, HCURSOR>> targets;
   targets.reserve(sizeof(kSystemCursors) / sizeof(kSystemCursors[0]));
   size_t aniCount = 0;
@@ -262,6 +266,7 @@ bool SystemCursorHider::Hide() {
     HCURSOR copy = static_cast<HCURSOR>(CopyIcon(blankCursor_));
     if (!copy) continue;
     if (SetSystemCursor(copy, entry.first)) {
+      replacedOemIds_.push_back(entry.first);
       ++replaced;
     } else {
       DestroyIcon(copy);
@@ -275,23 +280,116 @@ bool SystemCursorHider::Hide() {
   }
 
   hidden_ = true;
+  suspended_ = false;
   DiagLog(L"[cursor_hider] hidden %zu system cursors (%zu cached, %zu animated / %zu frames)",
           replaced, originalAnims_.size(), aniCount, aniFramesTotal);
   return true;
 }
 
+void SystemCursorHider::ReapplyBlank() {
+  if (!hidden_ || suspended_ || restoring_ || !blankCursor_ || replacedOemIds_.empty()) return;
+
+  size_t count = 0;
+  for (UINT oemId : replacedOemIds_) {
+    HCURSOR copy = static_cast<HCURSOR>(CopyIcon(blankCursor_));
+    if (!copy) continue;
+    if (SetSystemCursor(copy, oemId)) {
+      ++count;
+    } else {
+      DestroyIcon(copy);
+    }
+  }
+  DiagLog(L"[cursor_hider] reapplied blank cursor to %zu/%zu slots", count, replacedOemIds_.size());
+}
+
+void SystemCursorHider::Suspend() {
+  if (!hidden_ || suspended_ || restoring_) return;
+  suspended_ = true;
+  RestoreSystemCursorsNow();
+  DiagLog(L"[cursor_hider] suspended (higher-band UI)");
+}
+
+void SystemCursorHider::Resume() {
+  if (!hidden_ || !suspended_ || restoring_) return;
+  suspended_ = false;
+  ReapplyBlank();
+  DiagLog(L"[cursor_hider] resumed");
+}
+
+bool SystemCursorHider::IsBlankStillApplied() const {
+  if (!hidden_ || suspended_ || restoring_) return true;
+  HCURSOR hNorm = static_cast<HCURSOR>(
+      LoadImageW(nullptr, MAKEINTRESOURCEW(OCR_NORMAL), IMAGE_CURSOR, 0, 0, LR_SHARED));
+  if (!hNorm) return true;
+
+  ICONINFO ii{};
+  if (!GetIconInfo(hNorm, &ii)) return true;
+
+  bool isBlank = false;
+  if (ii.hbmColor == nullptr && ii.hbmMask != nullptr) {
+    BITMAP bm{};
+    if (GetObjectW(ii.hbmMask, sizeof(bm), &bm) && bm.bmWidth == 32 && bm.bmHeight == 64 &&
+        bm.bmBitsPixel == 1) {
+      struct MonoInfo {
+        BITMAPINFOHEADER hdr;
+        RGBQUAD colors[2];
+      } bi{};
+      bi.hdr.biSize = sizeof(BITMAPINFOHEADER);
+      bi.hdr.biWidth = 32;
+      bi.hdr.biHeight = -64;
+      bi.hdr.biPlanes = 1;
+      bi.hdr.biBitCount = 1;
+      bi.hdr.biCompression = BI_RGB;
+      uint8_t bits[4 * 64]{};
+      HDC mem = CreateCompatibleDC(nullptr);
+      if (mem) {
+        const int lines = static_cast<int>(GetDIBits(mem, ii.hbmMask, 0, 64, bits,
+                                                     reinterpret_cast<BITMAPINFO*>(&bi),
+                                                     DIB_RGB_COLORS));
+        DeleteDC(mem);
+        if (lines == 64) {
+          isBlank = true;
+          for (int i = 0; i < 4 * 32; ++i) {
+            if (bits[i] != 0xFF) {
+              isBlank = false;
+              break;
+            }
+          }
+          for (int i = 4 * 32; isBlank && i < 4 * 64; ++i) {
+            if (bits[i] != 0x00) {
+              isBlank = false;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (ii.hbmColor) DeleteObject(ii.hbmColor);
+  if (ii.hbmMask) DeleteObject(ii.hbmMask);
+  return isBlank;
+}
+
 void SystemCursorHider::Restore() {
-  if (hidden_ || InterlockedExchange(&g_needGlobalRestore, 0) != 0) {
+  const bool needRestore = hidden_ || (InterlockedExchange(&g_needGlobalRestore, 0) != 0);
+  // 先置位 restoring_/hidden_=false，防止自身的 SPI_SETCURSORS 广播触发重入 ReapplyBlank()。
+  restoring_ = true;
+  hidden_ = false;
+  suspended_ = false;
+  InterlockedExchange(&g_needGlobalRestore, 0);
+  if (needRestore) {
     RestoreSystemCursorsNow();
     DiagLog(L"[cursor_hider] system cursors restored");
   }
-  hidden_ = false;
+  replacedOemIds_.clear();
   originalAnims_.clear();
   StopWatchdog();
   if (blankCursor_) {
     DestroyCursor(blankCursor_);
     blankCursor_ = nullptr;
   }
+  restoring_ = false;
 }
 
 bool SystemCursorHider::LookupOriginalAnimation(HCURSOR hCursor, CursorAnimation& out) const {

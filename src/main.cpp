@@ -16,6 +16,7 @@
 #include <d3d11.h>
 #include <dcomp.h>
 #include <dxgi1_2.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <climits>
@@ -44,6 +45,7 @@ constexpr UINT kCursorRetryMs = 100;
 constexpr UINT kTopologyDebounceMs = 150;
 constexpr UINT kRecreateInitialBackoffMs = 500;
 constexpr UINT kRecreateMaxBackoffMs = 15000;
+constexpr UINT kShellUiResumeDelayMs = 150;
 constexpr uint32_t kPendingCapacity = 256;
 const wchar_t* const kWindowClass = L"TrailOverlay";
 const wchar_t* const kInstanceMutex = L"Local\\TrailOverlaySingleInstance";
@@ -110,6 +112,13 @@ uint64_t g_qpcFreq = 0;
 HANDLE g_timer = nullptr;
 uint64_t g_armedDeadline = 0;
 HINSTANCE g_instance = nullptr;
+UINT g_msgTaskbarCreated = 0;
+
+// ---- 高 Z-Band 系统界面（开始菜单/通知中心/搜索/任务管理器等）临时让出状态 ----
+HWND g_lastHoverRoot = nullptr;
+bool g_lastHoverHigherBand = false;
+uint64_t g_resumeAtQpc = 0;
+uint64_t g_reapplyBlankAt = 0;  // 延迟一小拍重刷透明光标，避免系统刚切回时竞争
 
 // ---- 可选诊断统计（--log 启用且有活动时每 2 秒输出一行）----
 uint64_t g_statWindowStart = 0;
@@ -389,8 +398,11 @@ CreateOverlayStatus CreateOverlay() {
     return CreateOverlayStatus::HotkeyBusy;
   }
 
+  WTSRegisterSessionNotification(g_hwnd, NOTIFY_FOR_THIS_SESSION);
+
   if (!InitRenderStack(g_windowRect, g_windowDpi, slot->guard.baselineMs(),
                        slot->desc.advancedColor)) {
+    WTSUnRegisterSessionNotification(g_hwnd);
     UnregisterHotKey(g_hwnd, kQuitHotkeyId);
     g_tearingDownWindow = true;
     DestroyWindow(g_hwnd);
@@ -460,12 +472,88 @@ void SwitchActiveMonitor(int monIdx, bool forceGeometrySync, uint64_t now) {
   }
 
   // 隐藏系统光标模式下，即便该屏暂停也要保留叠加层以呈现静止清晰光标。
-  if (!g_cursorHider.hidden() && slot.guard.paused()) {
+  if (!g_cursorHider.isEffectivelyHidden() && slot.guard.paused()) {
     SyncOverlayVisibility(false, now);
   } else {
     MoveAndShowOverlayWindow(slot.desc.rect, slot.desc.dpi);
   }
   g_needRenderStationary = true;
+}
+
+DWORD QueryWindowBand(HWND hwnd) {
+  if (!hwnd) return 0;
+  using PfnGetWindowBand = BOOL(WINAPI*)(HWND, PDWORD);
+  static PfnGetWindowBand fn = []() -> PfnGetWindowBand {
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    return u32 ? reinterpret_cast<PfnGetWindowBand>(GetProcAddress(u32, "GetWindowBand")) : nullptr;
+  }();
+  if (!fn) return 0;
+  DWORD band = 0;
+  return fn(hwnd, &band) ? band : 0;
+}
+
+bool IsWindowAboveOverlay(HWND target) {
+  if (!g_hwnd || !target || target == g_hwnd) return false;
+
+  const DWORD myBand = QueryWindowBand(g_hwnd);
+  const DWORD targetBand = QueryWindowBand(target);
+  if (myBand != 0 && targetBand > myBand) return true;
+
+  // 同层（ZBID_DESKTOP）内若有弹出的快捷菜单或置顶窗压在叠加层之上，向上有限扫描捕获。
+  HWND cur = g_hwnd;
+  for (int i = 0; i < 16; ++i) {
+    cur = GetWindow(cur, GW_HWNDPREV);
+    if (!cur) break;
+    if (cur == target) return true;
+  }
+  return false;
+}
+
+bool IsPointOverHigherBandUi(POINT pt) {
+  if (!g_windowVisible) return false;
+  HWND hit = WindowFromPoint(pt);
+  if (!hit) return false;
+  HWND root = GetAncestor(hit, GA_ROOT);
+  if (!root || root == g_hwnd) return false;
+
+  if (root == g_lastHoverRoot) return g_lastHoverHigherBand;
+  const bool above = IsWindowAboveOverlay(root);
+  g_lastHoverRoot = root;
+  g_lastHoverHigherBand = above;
+  return above;
+}
+
+void UpdateShellUiHover(POINT pt, uint64_t now) {
+  if (!g_cursorHider.hidden()) return;
+
+  const bool overHigher = IsPointOverHigherBandUi(pt);
+  if (overHigher) {
+    g_resumeAtQpc = 0;
+    if (!g_cursorHider.suspended()) {
+      g_cursorHider.Suspend();
+      HideCursorVisuals(now);
+      if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
+        g_arrayRenderer.SetKeepHeadVisible(false);
+      }
+    }
+  } else if (g_cursorHider.suspended()) {
+    if (g_resumeAtQpc == 0) {
+      g_resumeAtQpc = now + MsToTicks(kShellUiResumeDelayMs);
+    } else if (now >= g_resumeAtQpc) {
+      g_resumeAtQpc = 0;
+      g_cursorHider.Resume();
+      if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
+        g_arrayRenderer.SetKeepHeadVisible(true);
+      }
+      g_needRenderStationary = true;
+    }
+  }
+}
+
+void ScheduleReapplyBlank(uint64_t delayMs = 30) {
+  if (!g_cursorHider.isEffectivelyHidden()) return;
+  const uint64_t target = QpcNow() + MsToTicks(delayMs);
+  if (g_reapplyBlankAt == 0 || target < g_reapplyBlankAt) g_reapplyBlankAt = target;
 }
 
 void RequestTopologyRebuild(const wchar_t* reason) {
@@ -489,6 +577,11 @@ void ApplyTopologyChange(uint64_t now) {
   }
   SwitchActiveMonitor(PickInitialMonitor(), /*forceGeometrySync=*/true, now);
   g_displayGuard.ResetSession();
+  g_lastHoverRoot = nullptr;
+  g_lastHoverHigherBand = false;
+  if (g_cursorHider.isEffectivelyHidden()) {
+    g_cursorHider.ReapplyBlank();
+  }
 }
 
 bool EnsureCursorAnimation(HCURSOR hCursor, uint64_t now) {
@@ -566,6 +659,11 @@ void FlushPendingSamples(uint64_t now) {
   }
 
   const Sample& latest = batch[rawCount - 1];
+  UpdateShellUiHover(POINT{latest.x, latest.y}, now);
+  if (g_cursorHider.suspended()) {
+    return;
+  }
+
   const int targetMon = g_displayGuard.FindMonitorOrNearest(latest.x, latest.y);
   if (targetMon < 0) return;
   if (targetMon != g_activeMonitor) {
@@ -574,7 +672,7 @@ void FlushPendingSamples(uint64_t now) {
   }
 
   const bool paused = ActiveMonitorPaused();
-  if (paused && !g_cursorHider.hidden()) {
+  if (paused && !g_cursorHider.isEffectivelyHidden()) {
     SyncOverlayVisibility(false, now);
     return;
   }
@@ -623,7 +721,7 @@ void FlushPendingSamples(uint64_t now) {
         g_arrayRenderer.HideAll(/*autoCommit=*/false);
         dirty = true;
       }
-      if (g_cursorHider.hidden() && !g_cfg.usesBlur() && g_haveLastCursor) {
+      if (g_cursorHider.isEffectivelyHidden() && !g_cfg.usesBlur() && g_haveLastCursor) {
         const Sample head{g_lastCursorX, g_lastCursorY, now};
         bool ad = false;
         g_arrayRenderer.Update(&head, 1, now, &ad, /*autoCommit=*/false);
@@ -693,6 +791,13 @@ void ReconcileCursor(uint64_t now) {
 
   const int x = ci.ptScreenPos.x;
   const int y = ci.ptScreenPos.y;
+  // 定期对账时强制清缓存，避免同窗口句柄 Z-order 变化未感知。
+  g_lastHoverRoot = nullptr;
+  UpdateShellUiHover(POINT{x, y}, now);
+  if (g_cursorHider.suspended()) {
+    return;
+  }
+
   const int targetMon = g_displayGuard.FindMonitorOrNearest(x, y);
   if (targetMon >= 0 && targetMon != g_activeMonitor) {
     SwitchActiveMonitor(targetMon, /*forceGeometrySync=*/false, now);
@@ -700,7 +805,7 @@ void ReconcileCursor(uint64_t now) {
   }
 
   const bool paused = ActiveMonitorPaused();
-  if (paused && !g_cursorHider.hidden()) {
+  if (paused && !g_cursorHider.isEffectivelyHidden()) {
     SyncOverlayVisibility(false, now);
     return;
   }
@@ -712,7 +817,7 @@ void ReconcileCursor(uint64_t now) {
   const bool shapeChanged = (g_cursorHandle != prevHandle);
   const bool posChanged = (!g_haveLastCursor || x != g_lastCursorX || y != g_lastCursorY);
 
-  if (!g_haveLastCursor && !g_cursorHider.hidden() && !g_cfg.usesBlur()) {
+  if (!g_haveLastCursor && !g_cursorHider.isEffectivelyHidden() && !g_cfg.usesBlur()) {
     // 非隐藏系统光标的纯 array 模式：启动首次对账只建立位置基准，不凭空画点。
     g_lastCursorX = x;
     g_lastCursorY = y;
@@ -734,8 +839,8 @@ void ReconcileCursor(uint64_t now) {
 
   bool dirty = false;
   if (g_cfg.usesArray() && g_arrayRenderer.ready() &&
-      (posChanged || shapeChanged || (g_needRenderStationary && g_cursorHider.hidden()))) {
-    if (paused && !g_cursorHider.hidden()) {
+      (posChanged || shapeChanged || (g_needRenderStationary && g_cursorHider.isEffectivelyHidden()))) {
+    if (paused && !g_cursorHider.isEffectivelyHidden()) {
       g_arrayRenderer.HideAll(/*autoCommit=*/false);
       dirty = true;
     } else if (paused || !g_cfg.usesBlur() || posChanged) {
@@ -859,6 +964,7 @@ void ShutdownApp() {
   }
   g_armedDeadline = 0;
   if (g_hwnd) {
+    WTSUnRegisterSessionNotification(g_hwnd);
     UnregisterHotKey(g_hwnd, kQuitHotkeyId);
     g_tearingDownWindow = true;
     ShowWindow(g_hwnd, SW_HIDE);
@@ -885,9 +991,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (!g_movingWindow) RequestTopologyRebuild(L"WM_DPICHANGED");
       return 0;
     case WM_SETTINGCHANGE:
+      if (wParam == SPI_SETCURSORS ||
+          (lParam != 0 && _wcsicmp(reinterpret_cast<const wchar_t*>(lParam), L"Cursors") == 0)) {
+        ScheduleReapplyBlank(30);
+      }
       if (wParam == SPI_SETLOGICALDPIOVERRIDE ||
           (lParam != 0 && _wcsicmp(reinterpret_cast<const wchar_t*>(lParam), L"WindowMetrics") == 0)) {
         RequestTopologyRebuild(L"WM_SETTINGCHANGE");
+      }
+      return 0;
+    case WM_WTSSESSION_CHANGE:
+      if (wParam == WTS_SESSION_UNLOCK) {
+        ScheduleReapplyBlank(50);
+      }
+      return 0;
+    case WM_POWERBROADCAST:
+      if (wParam == PBT_APMRESUMEAUTOMATIC) {
+        ScheduleReapplyBlank(100);
       }
       return 0;
     case WM_HOTKEY:
@@ -899,6 +1019,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       if (!g_tearingDownWindow) PostQuitMessage(0);
       return 0;
     default:
+      if (g_msgTaskbarCreated != 0 && msg == g_msgTaskbarCreated) {
+        ScheduleReapplyBlank(100);
+        return 0;
+      }
       break;
   }
   return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -954,6 +1078,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
     return cleanupExit(1);
   }
 
+  g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
   wc.lpfnWndProc = WndProc;
@@ -979,7 +1104,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
   if (g_cfg.hideSystemCursor()) {
     g_cursorHider.Hide();
     if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
-      g_arrayRenderer.SetKeepHeadVisible(g_cursorHider.hidden());
+      g_arrayRenderer.SetKeepHeadVisible(g_cursorHider.isEffectivelyHidden());
     }
   }
 
@@ -1022,7 +1147,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
     if (!g_topologyDirty && g_displayGuard.Poll()) {
       if (ActiveMonitorPaused()) {
         g_history.Clear();
-        if (g_cursorHider.hidden()) {
+        if (g_cursorHider.isEffectivelyHidden()) {
           g_needRenderStationary = true;
         } else {
           SyncOverlayVisibility(false, now);
@@ -1030,11 +1155,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
       }
     }
 
+    // 处理系统事件触发的透明光标重刷（防重入 + 避开临时挂起期）。
+    if (g_reapplyBlankAt != 0 && now >= g_reapplyBlankAt) {
+      g_reapplyBlankAt = 0;
+      if (g_cursorHider.isEffectivelyHidden()) {
+        g_cursorHider.ReapplyBlank();
+      }
+    }
+
+    // 处理离开高 Z-Band 界面后的延迟恢复隐藏（150ms 回滞防边缘闪烁）。
+    if (g_resumeAtQpc != 0 && now >= g_resumeAtQpc) {
+      POINT pt{};
+      if (GetCursorPos(&pt)) {
+        const bool wasSuspended = g_cursorHider.suspended();
+        UpdateShellUiHover(pt, now);
+        if (wasSuspended && !g_cursorHider.suspended()) {
+          ReconcileCursor(now);
+        }
+      } else {
+        g_resumeAtQpc = 0;
+      }
+    }
+
     FlushPendingSamples(now);
 
     // 动态光标帧推进（仅 blur/both 模式；零 GPU 上传，由高分辨率定时器精确唤醒）。
     if (g_cfg.usesBlur() && g_blurRenderer.ready() && !g_deviceLost && !g_topologyDirty &&
-        g_cursorVisible) {
+        g_cursorVisible && !g_cursorHider.suspended()) {
       if (g_blurRenderer.AdvanceCursorFrame(now)) {
         bool dirty = false;
         RenderBlur(now, /*allowTrail=*/!ActiveMonitorPaused(), &dirty);
@@ -1064,7 +1211,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
       if (g_cfg.usesBlur() && g_blurRenderer.ready()) {
         if (blurExpiry != 0 && now >= blurExpiry) {
           blurExpiry = 0;
-          if (g_cursorHider.hidden()) {
+          if (g_cursorHider.isEffectivelyHidden()) {
             RenderBlur(now, /*allowTrail=*/false, &expDirty);
           } else {
             g_blurRenderer.Hide(/*autoCommit=*/false);
@@ -1101,7 +1248,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
         if (slot && InitRenderStack(slot->desc.rect, slot->desc.dpi, slot->guard.baselineMs(),
                                     slot->desc.advancedColor)) {
           if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
-            g_arrayRenderer.SetKeepHeadVisible(g_cursorHider.hidden());
+            g_arrayRenderer.SetKeepHeadVisible(g_cursorHider.isEffectivelyHidden());
           }
           g_windowRect = slot->desc.rect;
           g_windowDpi = slot->desc.dpi;
@@ -1126,6 +1273,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
       }
       EnsureTopmost(g_hwnd);
       if (g_hostReady && !HostDeviceValid()) g_deviceLost = true;
+      // 兜底捕获静默光标重置（例如从 UAC 安全桌面返回时系统未必广播 SPI_SETCURSORS）。
+      if (g_cursorHider.isEffectivelyHidden() && !g_cursorHider.IsBlankStillApplied()) {
+        DiagLog(L"[watch] system cursor reset detected silently -> reapplying blank");
+        g_cursorHider.ReapplyBlank();
+      }
       ReconcileCursor(now);
     }
 
@@ -1145,7 +1297,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
       if (arrExp != 0 && arrExp < deadline) deadline = arrExp;
     }
     if (blurExpiry != 0 && blurExpiry < deadline) deadline = blurExpiry;
-    if (g_cfg.usesBlur() && g_blurRenderer.ready()) {
+    if (g_reapplyBlankAt != 0 && g_reapplyBlankAt < deadline) deadline = g_reapplyBlankAt;
+    if (g_resumeAtQpc != 0 && g_resumeAtQpc < deadline) deadline = g_resumeAtQpc;
+    if (g_cfg.usesBlur() && g_blurRenderer.ready() && !g_cursorHider.suspended()) {
       const uint64_t nextAnim = g_blurRenderer.NextCursorFrameQpc();
       if (nextAnim != 0 && nextAnim < deadline) deadline = nextAnim;
     }

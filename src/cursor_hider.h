@@ -27,7 +27,22 @@ class SystemCursorHider {
   // 恢复所有系统光标到系统默认/主题状态（幂等）。
   void Restore();
 
+  // 当系统因解锁、主题/DPI 刷新、Explorer 重启或从 UAC 返回而重载了光标时，
+  // 保留已缓存的原始光标位图，仅重新把透明光标写回 OEM 槽位。
+  void ReapplyBlank();
+
+  // 悬停在高于普通桌面窗口带的系统界面（开始菜单、通知中心、搜索、任务管理器等）时，
+  // 临时恢复系统光标但不销毁备份与守护进程，离开后再由 Resume() 重新隐藏。
+  void Suspend();
+  void Resume();
+
+  // 轻量检测 OCR_NORMAL 当前是否仍为我们的 32x32 全透明单色光标（兜底捕获静默重置）。
+  bool IsBlankStillApplied() const;
+
   bool hidden() const { return hidden_; }
+  bool suspended() const { return suspended_; }
+  bool restoring() const { return restoring_; }
+  bool isEffectivelyHidden() const { return hidden_ && !suspended_; }
 
   // 尝试获取 hCursor 对应的原始光标动画/位图（若是已隐藏的标准系统光标则返回缓存的
   // 原始帧序列，否则返回 false 表示需要调用方自行 CaptureCursorAnimation）。
@@ -47,7 +62,10 @@ class SystemCursorHider {
   void StopWatchdog();
 
   bool hidden_ = false;
+  bool suspended_ = false;
+  bool restoring_ = false;
   HCURSOR blankCursor_ = nullptr;
+  std::vector<UINT> replacedOemIds_;
   std::unordered_map<HCURSOR, CursorAnimation> originalAnims_;
   HANDLE watchdogProcess_ = nullptr;
   HANDLE watchdogDoneEvent_ = nullptr;
