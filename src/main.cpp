@@ -10,6 +10,7 @@
 //   - 配备正常退出、atexit、未捕获异常、控制台 Ctrl 信号及轻量守护子进程多重恢复兜底。
 //
 // 全程不与 DWM 同步 vsync 节奏：纯输入事件驱动 + 高分辨率可等待定时器处理过期与动画帧推进。
+#define OEMRESOURCE
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -35,6 +36,7 @@
 #include "motion_blur_math.h"
 #include "mouse_sample.h"
 #include "overlay_renderer.h"
+#include "tray_icon.h"
 
 namespace {
 
@@ -74,7 +76,11 @@ OverlayRenderer g_arrayRenderer;
 BlurRenderer g_blurRenderer;
 DisplayGuardManager g_displayGuard;
 SystemCursorHider g_cursorHider;
+TrayIcon g_tray;
 MotionBlur::SampleHistory g_history;
+
+bool g_enabled = true;
+bool g_inTrayMenu = false;
 
 HCURSOR g_cursorHandle = nullptr;
 uint64_t g_nextCursorRetryTicks = 0;
@@ -581,6 +587,7 @@ void UpdateShellUiHover(POINT pt, uint64_t now) {
 void CALLBACK DesktopSwitchProc(HWINEVENTHOOK /*hook*/, DWORD /*event*/, HWND /*hwnd*/,
                                 LONG /*idObject*/, LONG /*idChild*/, DWORD /*eventThread*/,
                                 DWORD /*eventTime*/) {
+  if (!g_enabled || g_inTrayMenu) return;
   const uint64_t now = QpcNow();
   CheckInputDesktop(now);
   if (!g_onOtherDesktop) {
@@ -646,6 +653,7 @@ bool EnsureCursorAnimation(HCURSOR hCursor, uint64_t now) {
     g_nextCursorRetryTicks = 0;
     g_cursorCaptureFailureLogged = false;
     g_needRenderStationary = true;
+    g_tray.SetCursorAnimation(anim, now);
     if (g_cfg.usesArray() && g_arrayRenderer.ready()) CommitHost(now);
     if (anim.isAnimated() && g_cfg.usesBlur()) {
       DiagLog(L"[cursor] animated cursor %p loaded (%zu frames)",
@@ -993,6 +1001,7 @@ void LogStats(uint64_t now) {
 
 void ShutdownApp() {
   g_mouseHookReady = false;
+  g_tray.Destroy();
   if (g_desktopHook) {
     UnhookWinEvent(g_desktopHook);
     g_desktopHook = nullptr;
@@ -1074,6 +1083,202 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+void SeedInitialTrayCursor(uint64_t now) {
+  HCURSOR hArrow = static_cast<HCURSOR>(
+      LoadImageW(nullptr, MAKEINTRESOURCEW(OCR_NORMAL), IMAGE_CURSOR, 0, 0, LR_SHARED));
+  if (!hArrow) return;
+  CursorAnimation anim;
+  if (!g_cursorHider.LookupOriginalAnimation(hArrow, anim)) {
+    CaptureCursorAnimation(hArrow, anim);
+  }
+  if (!anim.empty()) {
+    g_tray.SetCursorAnimation(anim, now);
+  }
+}
+
+void SetEffectEnabled(bool enable, uint64_t now) {
+  if (enable == g_enabled) return;
+
+  if (!enable) {
+    g_enabled = false;
+    g_mouseHookReady = false;
+    if (g_desktopHook) {
+      UnhookWinEvent(g_desktopHook);
+      g_desktopHook = nullptr;
+    }
+    if (g_mouseHook) {
+      UnhookWindowsHookEx(g_mouseHook);
+      g_mouseHook = nullptr;
+    }
+    g_pendingHead = 0;
+    g_pendingCount = 0;
+    g_cursorHider.Restore();
+    g_reapplyBlankAt = 0;
+    g_onOtherDesktop = false;
+    g_lastHoverRoot = nullptr;
+    g_lastHoverHigherBand = false;
+    HideCursorVisuals(now);
+    SyncOverlayVisibility(false, now);
+    g_tray.SetState(false, g_cfg.mode);
+    DiagLog(L"[tray] effect paused");
+    return;
+  }
+
+  g_enabled = true;
+  g_cursorHandle = nullptr;
+  g_nextCursorRetryTicks = 0;
+  g_cursorCaptureFailureLogged = false;
+  g_needRenderStationary = true;
+  g_lastHoverRoot = nullptr;
+  g_lastHoverHigherBand = false;
+
+  if (g_topologyDirty || g_displayGuard.TopologyChanged()) {
+    ApplyTopologyChange(now);
+  }
+  if (g_cfg.hideSystemCursor()) {
+    g_cursorHider.Hide();
+    if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
+      g_arrayRenderer.SetKeepHeadVisible(g_cursorHider.isEffectivelyHidden());
+    }
+    if (!g_desktopHook) {
+      g_desktopHook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH,
+                                      nullptr, DesktopSwitchProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    }
+  }
+  if (!InstallMouseHook()) {
+    DiagFatal(L"Trail", L"WH_MOUSE_LL 低级鼠标钩子安装失败，保持暂停状态。");
+    SetEffectEnabled(false, now);
+    return;
+  }
+  g_displayGuard.ResetSession();
+  g_tray.SetState(true, g_cfg.mode);
+  DiagLog(L"[tray] effect enabled (mode=%ls)", g_cfg.modeName());
+  ReconcileCursor(now);
+}
+
+void SetTrailMode(TrailMode mode, uint64_t now) {
+  if (mode == g_cfg.mode) return;
+  g_cfg.mode = mode;
+  DiagLog(L"[tray] mode switched to %ls (session-only)", g_cfg.modeName());
+
+  if (!g_enabled) {
+    g_tray.SetState(false, g_cfg.mode);
+    return;
+  }
+
+  HideCursorVisuals(now);
+  g_cursorHandle = nullptr;
+  g_nextCursorRetryTicks = 0;
+  g_cursorCaptureFailureLogged = false;
+  g_needRenderStationary = true;
+  g_lastHoverRoot = nullptr;
+  g_lastHoverHigherBand = false;
+
+  if (g_cfg.hideSystemCursor()) {
+    if (!g_cursorHider.hidden()) {
+      g_cursorHider.Hide();
+    }
+    if (!g_desktopHook) {
+      g_desktopHook = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH,
+                                      nullptr, DesktopSwitchProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    }
+  } else {
+    if (g_desktopHook) {
+      UnhookWinEvent(g_desktopHook);
+      g_desktopHook = nullptr;
+    }
+    g_cursorHider.Restore();
+    g_onOtherDesktop = false;
+    g_reapplyBlankAt = 0;
+  }
+
+  const auto* slot = ActiveMonitorSlot();
+  if (slot && InitRenderStack(slot->desc.rect, slot->desc.dpi, slot->guard.baselineMs(),
+                              slot->desc.advancedColor)) {
+    if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
+      g_arrayRenderer.SetKeepHeadVisible(g_cursorHider.isEffectivelyHidden());
+    }
+    MoveAndShowOverlayWindow(slot->desc.rect, slot->desc.dpi);
+    g_deviceLost = false;
+  } else {
+    g_deviceLost = true;
+  }
+
+  g_tray.SetState(true, g_cfg.mode);
+  ReconcileCursor(now);
+}
+
+TrayState QueryTrayState(void* /*userData*/) {
+  return TrayState{g_enabled, g_cfg.mode};
+}
+
+void OnTrayMenuOpening(void* /*userData*/) {
+  g_inTrayMenu = true;
+  if (g_enabled && g_cursorHider.isEffectivelyHidden()) {
+    g_cursorHider.Suspend();
+    HideCursorVisuals(QpcNow());
+    if (g_cfg.usesArray() && !g_cfg.usesBlur()) {
+      g_arrayRenderer.SetKeepHeadVisible(false);
+    }
+  }
+}
+
+void OnTrayMenuClosed(void* /*userData*/, TrayAction action) {
+  g_inTrayMenu = false;
+  const uint64_t now = QpcNow();
+  switch (action) {
+    case TrayAction::ToggleEnabled:
+      SetEffectEnabled(!g_enabled, now);
+      break;
+    case TrayAction::SetModeBlur:
+      SetTrailMode(TrailMode::Blur, now);
+      break;
+    case TrayAction::SetModeArray:
+      SetTrailMode(TrailMode::Array, now);
+      break;
+    case TrayAction::SetModeBoth:
+      SetTrailMode(TrailMode::Both, now);
+      break;
+    case TrayAction::RestoreCursors:
+      SetEffectEnabled(false, now);
+      SystemCursorHider::RestoreGlobal();
+      DiagLog(L"[tray] system cursors restored globally");
+      break;
+    case TrayAction::OpenConfigDir:
+      if (!TrayIcon::OpenExeDirectory()) {
+        DiagLog(L"[tray] failed to open config directory");
+      }
+      break;
+    case TrayAction::ToggleAutoStart: {
+      const bool target = !TrayIcon::IsAutoStartEnabled();
+      if (!TrayIcon::SetAutoStartEnabled(target)) {
+        DiagLog(L"[tray] failed to update autostart (%d)", target ? 1 : 0);
+      } else {
+        DiagLog(L"[tray] autostart %ls", target ? L"enabled" : L"disabled");
+      }
+      break;
+    }
+    case TrayAction::Exit:
+      PostQuitMessage(0);
+      return;
+    case TrayAction::None:
+    default:
+      break;
+  }
+
+  if (g_enabled) {
+    CheckInputDesktop(now);
+    if (!g_onOtherDesktop) {
+      POINT pt{};
+      if (GetCursorPos(&pt)) {
+        g_lastHoverRoot = nullptr;
+        UpdateShellUiHover(pt, now);
+      }
+    }
+    ReconcileCursor(now);
+  }
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/, int /*show*/) {
@@ -1096,7 +1301,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
   if (instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
     CloseHandle(instanceMutex);
     DiagInit(false);
-    DiagFatal(L"Trail", L"Trail 已在运行中，请勿重复启动。\n如需退出已有实例，请按 Ctrl+Alt+Q。");
+    DiagFatal(L"Trail", L"Trail 已在运行中，请勿重复启动。\n可通过系统托盘图标或按 Ctrl+Alt+Q 退出已有实例。");
     DiagClose();
     return 1;
   }
@@ -1171,6 +1376,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
   UINT recreateBackoffMs = kRecreateInitialBackoffMs;
   uint64_t blurExpiry = 0;
 
+  TrayCallbacks trayCb{};
+  trayCb.getState = QueryTrayState;
+  trayCb.onMenuOpening = OnTrayMenuOpening;
+  trayCb.onMenuClosed = OnTrayMenuClosed;
+  if (g_tray.Create(hInstance, g_qpcFreq, trayCb)) {
+    g_tray.SetState(g_enabled, g_cfg.mode);
+    SeedInitialTrayCursor(loopStart);
+  }
+
   ReconcileCursor(loopStart);
 
   MSG msg{};
@@ -1186,7 +1400,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
     }
     if (!running) break;
 
+    if (!g_enabled) {
+      MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+      continue;
+    }
+
     const uint64_t now = QpcNow();
+
+    g_tray.AdvanceFrame(now);
 
     if (g_topologyDirty) {
       if (now >= g_topologyRebuildAt) ApplyTopologyChange(now);
@@ -1336,6 +1557,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrev*/, PWSTR /*cmdLine*/,
       const uint64_t nextAnim = g_blurRenderer.NextCursorFrameQpc();
       if (nextAnim != 0 && nextAnim < deadline) deadline = nextAnim;
     }
+    const uint64_t nextTray = g_tray.NextFrameQpc();
+    if (nextTray != 0 && nextTray < deadline) deadline = nextTray;
     WaitForWork(deadline);
   }
 

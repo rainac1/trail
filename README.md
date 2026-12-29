@@ -16,9 +16,9 @@ Trail adds motion blur or discrete multi-copy trails to your mouse cursor on Win
 
 1. Download or [build](#building-from-source) `trail.exe`.
 2. Double-click `trail.exe` to start.
-   - Trail runs quietly in the background with no main window or system tray icon.
+   - Trail runs quietly in the background with no main window, showing a system tray icon that dynamically mirrors the current pointer image (including animated `.ani` frames).
    - Only one instance can run at a time.
-3. Press **`Ctrl+Alt+Q`** to quit and restore your normal Windows pointer.
+3. Right-click the tray icon to toggle the effect, switch modes, restore system cursors, open the config folder, toggle Run at Startup, or exit; you can also press **`Ctrl+Alt+Q`** to quit and restore your normal Windows pointer.
 
 > **Requirements:** Windows 11 (21H2 or later) and a DirectX 11-capable graphics card.
 
@@ -81,7 +81,7 @@ trail.exe --restore-cursors
   ```bat
   trail.exe --restore-cursors
   ```
-- **Nothing appears on startup:** That is normal—Trail has no window or tray icon. Move your mouse to see it, and press `Ctrl+Alt+Q` to exit (or end `trail.exe` in Task Manager).
+- **Tray icon and menu:** Right-click the tray icon to open the menu (left-click does nothing). The icon mirrors your active cursor and animated frames, and shows a dimmed icon with a pause badge when paused. Switching modes from the tray applies to the current session only and does not overwrite `trail.ini`.
 - **Shortcut conflict:** If `Ctrl+Alt+Q` is already used by another app, Trail displays a message and exits instead of starting.
 - **Custom app or game cursors:** Trail can only hide standard Windows pointers. Apps or games that draw their own custom pointer may keep displaying it alongside the overlay trail.
 - **Switching between monitors:** The trail clears briefly when you cross to another screen to avoid keeping extra overlays active on idle monitors.

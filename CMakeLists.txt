@@ -40,6 +40,7 @@ add_executable(trail WIN32
   src/motion_blur_math.cpp
   src/overlay_renderer.cpp
   src/blur_renderer.cpp
+  src/tray_icon.cpp
   ${GENERATED_SHADER_HEADERS}
 )
 
@@ -62,4 +63,4 @@ else()
   target_compile_options(trail PRIVATE $<$<CONFIG:Release>:-O3>)
 endif()
 
-target_link_libraries(trail PRIVATE d3d11 dxgi dcomp shcore wtsapi32)
+target_link_libraries(trail PRIVATE d3d11 dxgi dcomp shcore wtsapi32 shell32 gdi32 advapi32)
